@@ -8,6 +8,8 @@ Dil seçimi sırası:
 Hiçbir fonksiyon istisna fırlatmaz.
 """
 import ctypes
+from contextvars import ContextVar
+from functools import wraps
 import os
 
 import durum_ortak as ortak
@@ -36,6 +38,10 @@ METINLER = {
         "yenileniyor": "Yenileniyor",
         "centik_bos": "LİMİT",
         "centik_yuzde": "{ad} %{yuzde}",
+        "centik_eski": "{ad} ?",
+        "centik_giris": "{ad} giriş",
+        "panel_giris": "Giriş",
+        "panel_bilinmiyor": "?",
         "kart_5s_baslik": "5 Saatlik Limit",
         "kart_hft_baslik": "Haftalık Limit",
         "kart_baska_yok": "Başka limit yok",
@@ -47,6 +53,9 @@ METINLER = {
         "yenilenme_tarih_sure": "Yenilenme: {tarih} ({sure} sonra)",
         "yenilenir_sure": "{sure} sonra yenilenir",
         "yenilenme_bilinmiyor": "Yenilenme zamanı bilinmiyor",
+        "kalan_bilinmiyor": "Bilinmiyor",
+        "reset_gecti_okunamadi": "Yenilenme saati geçti, yeni değer okunamadı",
+        "eski_veri": "{once} okundu",
         "son_guncelleme_on": "Son güncelleme: {deger}",
         "son_guncelleme_hic": "Son güncelleme: hiç",
         "once_hic": "hiç",
@@ -75,6 +84,7 @@ METINLER = {
         "kaynak_eski_elle": "Eski elle veri",
         "kaynak_otomatik_yenilendi": "Otomatik (yenilendi)",
         "kaynak_otomatik_gizli": "Otomatik (arka planda açılıp okundu)",
+        "kaynak_otomatik_cli": "Otomatik (agy)",
         "kaynak_otomatik_gh": "Otomatik (gh)",
         "diger_grup_satir": "{ad}: 5 saatlik {b5} · haftalık {bh}",
         "diger_grup_yuzde": "%{deger}",
@@ -93,7 +103,7 @@ METINLER = {
         "agy_haftalik": "Haftalık",
         "yol_claude": "Claude Code'un kendi komutu: claude -p /usage (giriş bilgisine dokunulmaz)",
         "yol_codex": "Codex'in kendi sunucusu: codex app-server, rate limit sorgusu (giriş bilgisine dokunulmaz)",
-        "yol_antigravity": "Antigravity'nin bu bilgisayarda açtığı yerel kapı (hub_*.json + RetrieveUserQuotaSummary); yalnız uygulama açıkken okunur, güncellemeyle bozulabilir",
+        "yol_antigravity": "Antigravity'nin bu bilgisayarda açtığı yerel kapı (hub_*.json + RetrieveUserQuotaSummary); uygulama kapalıysa agy usage komutu; güncellemeyle bozulabilir",
         "yol_copilot": "GitHub'ın resmi gh komutu: gh api copilot_internal/user (belgesiz uç nokta; giriş bilgisini gh yönetir)",
         "copilot_kota_premium": "Premium istek",
         "copilot_kota_chat": "Sohbet",
@@ -103,6 +113,7 @@ METINLER = {
         "hata_bilinmeyen_arac": "Bilinmeyen araç: {arac}",
         "zaman_asimi_sn": "zaman aşımı ({sn} sn)",
         "claude_yenilendi": "Claude limitleri yenilendi",
+        "claude_giris_gerekli": "Claude girişi bitmiş. Terminalde claude auth login yaz.",
         "claude_okunamadi": "Claude okunamadı, mevcut veri korundu ({detay})",
         "claude_okunamadi_kisa": "Claude okunamadı ({detay})",
         "claude_yazilamadi": "Claude okundu ama durum.json yazılamadı",
@@ -125,6 +136,7 @@ METINLER = {
         "codex_hata_dondu": "codex hata döndü: {mesaj}",
         "codex_iletisim_yok": "codex ile iletişim kurulamadı: {hata}",
         "agy_yenilendi": "Antigravity limitleri yenilendi",
+        "agy_cli_yenilendi": "Antigravity açılmadan okundu",
         "agy_gizli_yenilendi": "Antigravity arka planda açılıp okundu",
         "agy_bes_saat_yenilendi": "Antigravity 5 saatlik yenilendi (haftalık alınamadı)",
         "agy_kapali_not": "Antigravity kapalı · açılınca kendiliğinden okunur",
@@ -173,6 +185,10 @@ METINLER = {
         "yenileniyor": "Refreshing",
         "centik_bos": "LIMIT",
         "centik_yuzde": "{ad} {yuzde}%",
+        "centik_eski": "{ad} ?",
+        "centik_giris": "{ad} sign in",
+        "panel_giris": "Sign in",
+        "panel_bilinmiyor": "?",
         "kart_5s_baslik": "5-Hour Limit",
         "kart_hft_baslik": "Weekly Limit",
         "kart_baska_yok": "No other limit",
@@ -184,6 +200,9 @@ METINLER = {
         "yenilenme_tarih_sure": "Resets: {tarih} (in {sure})",
         "yenilenir_sure": "Resets in {sure}",
         "yenilenme_bilinmiyor": "Reset time unknown",
+        "kalan_bilinmiyor": "Unknown",
+        "reset_gecti_okunamadi": "Reset time passed, new value not read yet",
+        "eski_veri": "read {once}",
         "son_guncelleme_on": "Last updated: {deger}",
         "son_guncelleme_hic": "Last updated: never",
         "once_hic": "never",
@@ -212,6 +231,7 @@ METINLER = {
         "kaynak_eski_elle": "Legacy manual data",
         "kaynak_otomatik_yenilendi": "Auto (refreshed)",
         "kaynak_otomatik_gizli": "Auto (read via hidden launch)",
+        "kaynak_otomatik_cli": "Auto (agy)",
         "kaynak_otomatik_gh": "Auto (gh)",
         "diger_grup_satir": "{ad}: 5h {b5} · weekly {bh}",
         "diger_grup_yuzde": "{deger}%",
@@ -230,7 +250,7 @@ METINLER = {
         "agy_haftalik": "Weekly",
         "yol_claude": "Claude Code CLI: claude -p /usage (never touches credentials)",
         "yol_codex": "Codex local server: codex app-server rate limit query (never touches credentials)",
-        "yol_antigravity": "Antigravity local port (hub_*.json + RetrieveUserQuotaSummary); works only while the app is open, undocumented",
+        "yol_antigravity": "Antigravity local port (hub_*.json + RetrieveUserQuotaSummary); agy usage command while the app is closed; undocumented",
         "yol_copilot": "Official GitHub CLI: gh api copilot_internal/user (undocumented endpoint; gh handles auth)",
         "copilot_kota_premium": "Premium requests",
         "copilot_kota_chat": "Chat",
@@ -240,6 +260,7 @@ METINLER = {
         "hata_bilinmeyen_arac": "Unknown tool: {arac}",
         "zaman_asimi_sn": "timeout ({sn}s)",
         "claude_yenilendi": "Claude limits refreshed",
+        "claude_giris_gerekli": "Claude sign-in expired. Run claude auth login in a terminal.",
         "claude_okunamadi": "Claude read failed, existing data kept ({detay})",
         "claude_okunamadi_kisa": "Claude read failed ({detay})",
         "claude_yazilamadi": "Claude read OK, but failed to write durum.json",
@@ -262,6 +283,7 @@ METINLER = {
         "codex_hata_dondu": "codex returned error: {mesaj}",
         "codex_iletisim_yok": "could not communicate with codex: {hata}",
         "agy_yenilendi": "Antigravity limits refreshed",
+        "agy_cli_yenilendi": "Antigravity read without opening the app",
         "agy_gizli_yenilendi": "Antigravity read via hidden background launch",
         "agy_bes_saat_yenilendi": "Antigravity 5h refreshed (weekly unavailable)",
         "agy_kapali_not": "Antigravity closed · auto-reads when opened",
@@ -306,6 +328,8 @@ def _windows_ui_dili():
 
 def etkin_dil(durum=None, yol=None):
     """Etkin dil kodunu döner: 'tr' veya 'en'. Asla istisna fırlatmaz."""
+    if durum is None and yol is None and _cizim_dili.get():
+        return _cizim_dili.get()
     try:
         ortam = (os.environ.get("LIMITNOTCH_DIL") or "").strip().lower()
         if ortam in DESTEKLENEN_DILLER:
@@ -334,10 +358,25 @@ def dil_ayarla(kod, yol=None):
         return False
 
 
+_cizim_dili = ContextVar("cizim_dili", default=None)
+
+
+def durum_dili(fn):
+    """Çizim boyunca aynı durum kaydını kullan, her metinde dosya açma."""
+    @wraps(fn)
+    def ciz(self, *args, **kwargs):
+        onceki = _cizim_dili.set(etkin_dil(self.durum))
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            _cizim_dili.reset(onceki)
+    return ciz
+
+
 def t(anahtar, **kw):
     """Etkin dildeki metni döner; eksikse TR'ye, o da yoksa anahtarın kendisine düşer."""
     try:
-        d = etkin_dil()
+        d = _cizim_dili.get() or etkin_dil()
         sablon = METINLER.get(d, {}).get(anahtar)
         if sablon is None:
             sablon = METINLER["tr"].get(anahtar)

@@ -37,9 +37,9 @@ Konsolsuz başlatmak için `baslat.vbs` veya `Limit-Cubugu.cmd` dosyalarını da
 
 | Araç | Durum | Nereden okur |
 |---|---|---|
-| **Claude Code** | Kararlı | `claude -p /usage --output-format json` (resmi CLI; kimlik dosyalarına dokunulmaz) |
-| **Codex** | Kararlı | Yerel `codex app-server` JSON-RPC (`account/rateLimits/read`) |
-| **Antigravity** | Deneysel | Bilgisayardaki yerel kapı (`hub_*.json` + `RetrieveUserQuotaSummary`). Uygulama kapalıysa LimitNotch onu görünmez ayrı bir Windows masaüstünde, ayrı profille açar, kotayı okuyup kapatır (~7 sn, en çok 10 dakikada bir; kapatmak için `LIMIT_CUBUGU_AGY_GIZLI=0`). |
+| **Claude Code** | Kararlı | `claude -p /usage --output-format json` (resmi CLI; kimlik dosyalarına dokunulmaz), arka planda hazır tutulur |
+| **Codex** | Kararlı | Yerel `codex app-server` JSON-RPC (`account/rateLimits/read`), arka planda hazır tutulur |
+| **Antigravity** | Deneysel | Bilgisayardaki yerel kapı (`hub_*.json` + `RetrieveUserQuotaSummary`). Uygulama kapalıysa `agy usage --json` çalıştırılır (resmi CLI, jeton harcamaz). O da olmazsa LimitNotch uygulamayı görünmez ayrı bir Windows masaüstünde, ayrı profille açar, kotayı okuyup kapatır (~7 sn, en çok 10 dakikada bir; kapatmak için `LIMIT_CUBUGU_AGY_GIZLI=0`). |
 | **GitHub Copilot** | Deneysel | Resmi GitHub CLI `gh api copilot_internal/user` (belgesiz uç nokta; aylık kota) |
 
 > **Cursor neden yok?**
@@ -62,7 +62,7 @@ Python kaynak kodundan çalıştırıyorsanız `~/.claude/settings.json` dosyan�
 
 ## Sık Sorunlar
 
-- **Antigravity "kapalı" diyor:** Antigravity masaüstü uygulamasının açık olduğundan emin olun; yalnız `agy` CLI çalışırken yerel kapı anahtarı yayınlanmaz.
+- **Antigravity "kapalı" diyor:** Uygulama kapalıyken limit `agy usage` komutuyla okunur; `agy` CLI kurulu ve giriş yapılmış olmalı. Yoksa Antigravity masaüstü uygulamasını açın.
 - **Copilot görünmüyor:** `gh` kurulu ve giriş yapılmış (`gh auth login`) olmalı; ardından panelde sağ tık → **Araçları seç…** ile Copilot'u işaretleyin.
 - **İlk açılışta araç bulunamadı:** İlgili CLI'ın `PATH`'te olduğundan emin olup sağ tık → **Araçları seç…** açın.
 

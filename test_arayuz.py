@@ -6,6 +6,7 @@ Gerçek Codex/Claude'u çağırmaz: sorgular sahte fonksiyonla değiştirilir.
 otomatik yenilemenin kapalı olması ve tekil/toplu Yenile düğmelerini doğrular, sonra kendini kapatır.
 Çalıştırma:  py -3 test_arayuz.py
 """
+import importlib
 import importlib.util
 import math
 import os
@@ -27,8 +28,14 @@ os.environ["LIMIT_CUBUGU_KURULUM"] = "0"
 os.environ["LIMITNOTCH_DIL"] = "tr"
 sys.path.insert(0, BURASI)
 
-import dil  # noqa: E402
 import durum_ortak as ortak  # noqa: E402
+
+# discover'da durum_ortak daha önce gerçek dosya yoluyla yüklenmiş olur: test yoluyla yeniden yükle.
+importlib.reload(ortak)
+if os.path.abspath(ortak.DURUM_DOSYASI) != os.path.join(CIKTI, "durum.json"):
+    raise RuntimeError("test gerçek durum.json'a yazacaktı, durduruldu: " + ortak.DURUM_DOSYASI)
+
+import dil  # noqa: E402
 import yenileyici  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("limit_cubugu", os.path.join(BURASI, "limit_cubugu.pyw"))
@@ -49,7 +56,17 @@ simdi = time.time()
 kontrol(lc.durum_rengi(78) == lc.YESIL and lc.durum_rengi(35) == lc.AMBER
         and lc.durum_rengi(10) == lc.KIRMIZI and lc.durum_rengi(None) == lc.GRI, "renk eşikleri")
 b = {"bes_saat": {"kalan": 12, "resets_at": simdi - 5}}
-kontrol(ortak.pencere_durumu(b, "bes_saat", simdi) == (100.0, simdi - 5, True), "süresi dolan pencere %100 (yenilendi)")
+kontrol(ortak.pencere_durumu(b, "bes_saat", simdi) == (None, simdi - 5, False),
+        "hiç okunma zamanı olmayan (bayat) bölümde süresi dolan pencere bilinmiyor")
+b["guncellendi"] = simdi - 60
+kontrol(ortak.pencere_durumu(b, "bes_saat", simdi) == (100.0, simdi - 5, True), "güncel bölümde süresi dolan pencere %100 (yenilendi)")
+b["guncellendi"] = simdi - ortak.BAYAT_SN - 1
+kontrol(ortak.pencere_durumu(b, "bes_saat", simdi) == (None, simdi - 5, False), "bayat bölümde yalan %100 yok")
+b["bes_saat"]["resets_at"] = simdi + 60
+kontrol(ortak.pencere_durumu(b, "bes_saat", simdi) == (12.0, simdi + 60, False), "bayat ama reset gelecekte: son değer")
+kontrol(not ortak.bayat_mi({"guncellendi": simdi - ortak.BAYAT_SN}, simdi)
+        and ortak.bayat_mi({"guncellendi": simdi - ortak.BAYAT_SN - 1}, simdi)
+        and ortak.bayat_mi({}, simdi) and ortak.bayat_mi(None, simdi), "bayat_mi sınırı 15 dk")
 
 # #4 küçük + orta mantık korumaları
 kontrol(ortak.sayi(float("nan")) is None and ortak.sayi(float("inf")) is None
@@ -467,11 +484,11 @@ def adimlar():
     kontrol(uyg._centik_ozeti(t_test) == ("LİMİT", lc.VURGU), "veri yokken çentik özeti 'LİMİT'")
     uyg.durum = {
         "surum": 1,
-        "claude": {"bes_saat": {"kalan": 78, "resets_at": t_test + 3600}},
-        "codex": {"bes_saat": {"kalan": 63, "resets_at": t_test + 3600}},
+        "claude": {"guncellendi": t_test, "haftalik": {"kalan": 78, "resets_at": t_test + 3600}},
+        "codex": {"guncellendi": t_test, "haftalik": {"kalan": 63, "resets_at": t_test + 3600}},
     }
     kontrol(uyg._centik_ozeti(t_test) == ("Codex %63", lc.YESIL), "çentik en düşük kalan aracı gösterir (Codex %63)")
-    uyg.durum["claude"] = {"bes_saat": {"kalan": 0, "resets_at": t_test + 370}}
+    uyg.durum["claude"] = {"guncellendi": t_test, "haftalik": {"kalan": 0, "resets_at": t_test + 370}}
     kontrol(uyg._centik_ozeti(t_test) == ("Claude 6dk", lc.KIRMIZI),
             "limiti dolan araç çentikte kırmızı geri sayımla gösterilir (Claude 6dk)")
     uyg.kapat()
@@ -482,8 +499,8 @@ def adimlar():
     uyg.bildirim_gizle()
     uyg.durum = {
         "surum": 1,
-        "claude": {"bes_saat": {"kalan": 25.0, "resets_at": t_test - 2}},
-        "codex": {"bes_saat": {"kalan": 12.0, "resets_at": t_test + 3600}},
+        "claude": {"guncellendi": t_test, "bes_saat": {"kalan": 25.0, "resets_at": t_test - 2}},
+        "codex": {"guncellendi": t_test, "bes_saat": {"kalan": 12.0, "resets_at": t_test + 3600}},
     }
     uyg._onceki_durum = {
         ("claude", "bes_saat"): (25.0, t_test - 2, False),
@@ -567,7 +584,7 @@ def adimlar():
                 "yenile ve sonuç alımı OtomatikPlan kayıtlarını günceller")
 
         uyg.yenile = lambda araclar=None: (cagrilan.append(list(araclar or [])), True)[1]
-        uyg.otomatik = SimpleNamespace(vadesi_gelenler=lambda araclar: ["codex"])
+        uyg.otomatik = SimpleNamespace(vadesi_gelenler=lambda araclar, resetler=None: ["codex"])
         uyg.yenileniyor.clear()
 
         # (a) Ortam "0" iken _otomatik_kontrol hiçbir şey başlatmaz
@@ -576,32 +593,83 @@ def adimlar():
         kontrol((not eski_otomatik_acik) and not cagrilan,
                 "LIMIT_CUBUGU_OTOMATIK=0 iken _otomatik_kontrol hiçbir şey başlatmaz")
 
-        # (b) otomatik_acik=True, 61 sn geçmiş ve vadeli araç varken yalnız o araç için yenile çağrılır
+        # (b) otomatik_acik=True, başlangıç beklemesi geçmiş ve vadeli araç varken yalnız o araç için yenile çağrılır
         uyg.otomatik_acik = True
         uyg._otomatik_baslangic = time.time() - 61
         uyg._otomatik_kontrol()
         kontrol(cagrilan == [["codex"]],
-                "otomatik açık ve 61 sn dolunca yalnız vadeli araç için yenile çağrılır")
+                "otomatik açık ve başlangıç beklemesi dolunca yalnız vadeli araç için yenile çağrılır")
 
         # Birden fazla vadeli araç varken yalnız ilk araç başlatılır
         cagrilan.clear()
-        uyg.otomatik = SimpleNamespace(vadesi_gelenler=lambda araclar: ["claude", "codex"])
+        uyg.otomatik = SimpleNamespace(vadesi_gelenler=lambda araclar, resetler=None: ["claude", "codex"])
         uyg._otomatik_kontrol()
         kontrol(cagrilan == [["claude"]],
                 "birden fazla vadeli araç varken yalnız ilk araç başlatılır")
 
-        # (c) self.yenileniyor doluyken hiçbir şey başlatmaz
+        # (c) süren (takılmış) bir araç ötekileri bekletmez, kendisi yeniden başlatılmaz
         cagrilan.clear()
         uyg.yenileniyor.add("claude")
         uyg._otomatik_kontrol()
-        kontrol(not cagrilan, "self.yenileniyor doluyken _otomatik_kontrol hiçbir şey başlatmaz")
+        kontrol(cagrilan == [["codex"]], "bir araç yenilenirken _otomatik_kontrol sıradaki boştaki aracı başlatır")
         uyg.yenileniyor.clear()
 
-        # (d) 60 sn dolmadan hiçbir şey başlatmaz
+        # (d) 3 sn dolmadan hiçbir şey başlatmaz
         cagrilan.clear()
-        uyg._otomatik_baslangic = time.time() - 30
+        uyg._otomatik_baslangic = time.time() - 1
         uyg._otomatik_kontrol()
-        kontrol(not cagrilan, "başlangıçtan 60 sn dolmadan _otomatik_kontrol hiçbir şey başlatmaz")
+        kontrol(not cagrilan, "başlangıçtan 3 sn dolmadan _otomatik_kontrol hiçbir şey başlatmaz")
+
+        # (e) panel açılınca son denemesi 15 sn'den eski araçlar hemen yenilenir; otomatik kapalıyken asla
+        son = {"claude": time.time() - 16, "codex": time.time() - 5, "antigravity": None}
+        uyg.otomatik = SimpleNamespace(son_deneme=son.get)
+        uyg.yenileniyor.clear()
+        cagrilan.clear()
+        uyg.kapat()
+        uyg.ac()
+        kontrol(cagrilan == [["claude", "antigravity"]], "panel açılınca eskiyen araçlar hemen yenilenir")
+        uyg.otomatik_acik = False
+        cagrilan.clear()
+        uyg.kapat()
+        uyg.ac()
+        kontrol(not cagrilan, "otomatik kapalıyken panel açılışı yenileme başlatmaz")
+
+        # (f) fare çubuğa gelince okuma panel açılmadan başlar; üstünde dururken tekrarlamaz
+        uyg._fare_ustunde = False
+        uyg._fare_izle(True)
+        kontrol(not cagrilan, "otomatik kapalıyken farenin gelmesi yenileme başlatmaz")
+        uyg.otomatik_acik = True
+        uyg._fare_izle(False)
+        kontrol(not cagrilan, "fare çubukta değilken yenileme başlamaz")
+        uyg._fare_izle(True)
+        uyg._fare_izle(True)
+        kontrol(cagrilan == [["claude", "antigravity"]], "fare gelince eskiyen araçlar bir kez yenilenir")
+        uyg._fare_izle(False)
+        son.update(claude=time.time(), antigravity=time.time())
+        uyg._fare_izle(True)
+        kontrol(len(cagrilan) == 1, "15 sn içinde yeniden gelince okuma tekrarlanmaz")
+
+        # (g) gerçek yoklama adımı: fare çentiğe gelince panel daha kapalıyken okuma başlar
+        uyg.kapat()
+        bekle(0.3)
+        son.update(claude=None, antigravity=time.time(), codex=time.time())
+        uyg._fare_ustunde = False
+        cagrilan.clear()
+        x1, y1, x2, y2 = uyg._alan(uyg.kok)
+        uyg.kok.winfo_pointerxy = lambda: ((x1 + x2) // 2, (y1 + y2) // 2)
+        try:
+            uyg._yokla_adim()
+            kontrol(cagrilan == [["claude"]] and not uyg.acik,
+                    "fare çentiğe gelince okuma panel açılmadan başlar")
+        finally:
+            del uyg.kok.winfo_pointerxy
+            uyg.uzerinde_bas = None
+        uyg.otomatik_acik = False
+        uyg._fare_ustunde = False
+        uyg.kapat()
+        bekle(0.22)
+        uyg.ac()
+        bekle(0.22)
     finally:
         uyg.otomatik_acik = eski_otomatik_acik
         uyg._otomatik_baslangic = eski_otomatik_bas
@@ -894,9 +962,9 @@ def adimlar():
         # (a) 5 sn sırayla dönme + araç bazlı durum rengi + başa sarma
         uyg.durum = {
             "surum": 1,
-            "claude": {"bes_saat": {"kalan": 82, "resets_at": t24 + 3600}},
-            "codex": {"bes_saat": {"kalan": 31, "resets_at": t24 + 3600}},
-            "antigravity": {"bes_saat": {"kalan": 94, "resets_at": t24 + 3600}},
+            "claude": {"guncellendi": t24, "haftalik": {"kalan": 82, "resets_at": t24 + 3600}},
+            "codex": {"guncellendi": t24, "haftalik": {"kalan": 31, "resets_at": t24 + 3600}},
+            "antigravity": {"guncellendi": t24, "haftalik": {"kalan": 94, "resets_at": t24 + 3600}},
         }
         uyg._centik_dongu_sifirla()
         kontrol(uyg._centik_durumu(t24, saat=100.0) == ("Claude %82", lc.YESIL, 0),
@@ -911,7 +979,7 @@ def adimlar():
                 "çentik döngüsü t=15 sn'de başa sarar (Claude %82)")
 
         # %17 (>=15 eşiği, <20 kırmızı): kritik kilide girmez, sırası gelince kırmızı olur
-        uyg.durum["codex"] = {"bes_saat": {"kalan": 17, "resets_at": t24 + 3600}}
+        uyg.durum["codex"] = {"guncellendi": t24, "haftalik": {"kalan": 17, "resets_at": t24 + 3600}}
         uyg._centik_dongu_sifirla()
         kontrol(uyg._centik_durumu(t24, saat=120.0) == ("Claude %82", lc.YESIL, 0)
                 and uyg._centik_durumu(t24, saat=125.0) == ("Codex %17", lc.KIRMIZI, 1)
@@ -921,8 +989,8 @@ def adimlar():
         # (b) Verisi olmayan aracı atlama, tek veri, sıfır veri
         uyg.durum = {
             "surum": 1,
-            "claude": {"bes_saat": {"kalan": 82, "resets_at": t24 + 3600}},
-            "antigravity": {"bes_saat": {"kalan": 94, "resets_at": t24 + 3600}},
+            "claude": {"guncellendi": t24, "haftalik": {"kalan": 82, "resets_at": t24 + 3600}},
+            "antigravity": {"guncellendi": t24, "haftalik": {"kalan": 94, "resets_at": t24 + 3600}},
         }
         uyg._centik_dongu_sifirla()
         kontrol(uyg._centik_durumu(t24, saat=200.0) == ("Claude %82", lc.YESIL, 0)
@@ -932,7 +1000,7 @@ def adimlar():
 
         uyg.durum = {
             "surum": 1,
-            "codex": {"bes_saat": {"kalan": 42, "resets_at": t24 + 3600}},
+            "codex": {"guncellendi": t24, "haftalik": {"kalan": 42, "resets_at": t24 + 3600}},
         }
         uyg._centik_dongu_sifirla()
         kontrol(uyg._centik_gecis_durumu(t24, saat=220.0) == ("Codex %42", lc.AMBER, 1, None, 1.0)
@@ -948,31 +1016,31 @@ def adimlar():
         # (c) Kritik kilit: 0% dolmuş (gelecek reset), <15%, öncelik sırası ve kritik geçince devam
         uyg.durum = {
             "surum": 1,
-            "claude": {"bes_saat": {"kalan": 0, "resets_at": t24 + 370}},
-            "codex": {"bes_saat": {"kalan": 31, "resets_at": t24 + 3600}},
-            "antigravity": {"bes_saat": {"kalan": 94, "resets_at": t24 + 3600}},
+            "claude": {"guncellendi": t24, "haftalik": {"kalan": 0, "resets_at": t24 + 370}},
+            "codex": {"guncellendi": t24, "haftalik": {"kalan": 31, "resets_at": t24 + 3600}},
+            "antigravity": {"guncellendi": t24, "haftalik": {"kalan": 94, "resets_at": t24 + 3600}},
         }
         uyg._centik_dongu_sifirla()
         kontrol(uyg._centik_durumu(t24, saat=300.0) == ("Claude 6dk", lc.KIRMIZI, 0)
                 and uyg._centik_durumu(t24, saat=306.0) == ("Claude 6dk", lc.KIRMIZI, 0),
                 "0% dolmuş araç çentiği kırmızı geri sayıma kilitler (döngü durur)")
 
-        uyg.durum["codex"] = {"bes_saat": {"kalan": 0, "resets_at": t24 + 190}}
+        uyg.durum["codex"] = {"guncellendi": t24, "haftalik": {"kalan": 0, "resets_at": t24 + 190}}
         kontrol(uyg._centik_durumu(t24, saat=310.0) == ("Codex 3dk", lc.KIRMIZI, 1),
                 "iki dolmuş araçta daha kısa resetli olan önceliklidir")
 
         uyg.durum = {
             "surum": 1,
-            "claude": {"bes_saat": {"kalan": 82, "resets_at": t24 + 3600}},
-            "codex": {"bes_saat": {"kalan": 12, "resets_at": t24 + 3600}},
-            "antigravity": {"bes_saat": {"kalan": 94, "resets_at": t24 + 3600}},
+            "claude": {"guncellendi": t24, "haftalik": {"kalan": 82, "resets_at": t24 + 3600}},
+            "codex": {"guncellendi": t24, "haftalik": {"kalan": 12, "resets_at": t24 + 3600}},
+            "antigravity": {"guncellendi": t24, "haftalik": {"kalan": 94, "resets_at": t24 + 3600}},
         }
         uyg._centik_dongu_sifirla()
         kontrol(uyg._centik_durumu(t24, saat=320.0) == ("Codex %12", lc.KIRMIZI, 1)
                 and uyg._centik_durumu(t24, saat=326.0) == ("Codex %12", lc.KIRMIZI, 1),
                 "%15 altı kritik araç çentiği kırmızıya kilitler")
 
-        uyg.durum["codex"] = {"bes_saat": {"kalan": 65, "resets_at": t24 + 3600}}
+        uyg.durum["codex"] = {"guncellendi": t24, "haftalik": {"kalan": 65, "resets_at": t24 + 3600}}
         kontrol(uyg._centik_durumu(t24, saat=330.0) == ("Claude %82", lc.YESIL, 0)
                 and uyg._centik_durumu(t24, saat=335.0) == ("Codex %65", lc.YESIL, 1)
                 and uyg._centik_durumu(t24, saat=340.0) == ("AGY %94", lc.YESIL, 2),
@@ -981,9 +1049,9 @@ def adimlar():
         # (d) Yumuşak 0.35 sn geçiş interpolasyonu (gecis_t, onceki_metin, renk karışımı) ve centik_gorseli sözleşmesi
         uyg.durum = {
             "surum": 1,
-            "claude": {"bes_saat": {"kalan": 82, "resets_at": t24 + 3600}},
-            "codex": {"bes_saat": {"kalan": 31, "resets_at": t24 + 3600}},
-            "antigravity": {"bes_saat": {"kalan": 94, "resets_at": t24 + 3600}},
+            "claude": {"guncellendi": t24, "haftalik": {"kalan": 82, "resets_at": t24 + 3600}},
+            "codex": {"guncellendi": t24, "haftalik": {"kalan": 31, "resets_at": t24 + 3600}},
+            "antigravity": {"guncellendi": t24, "haftalik": {"kalan": 94, "resets_at": t24 + 3600}},
         }
         uyg._centik_dongu_sifirla()
         g0 = uyg._centik_gecis_durumu(t24, saat=400.0)
@@ -1060,7 +1128,7 @@ def adimlar():
         uyg._centik_dongu_sifirla()
         bekle(0.05)
 
-    # 25) Çentik renk ayrımı: noktalar haftalık, alt çizgi (vurgu_renk) 5 saatlik
+    # 25) Çentik renk ayrımı: noktalar 5 saatlik, alt çizgi (vurgu_renk) haftalık
     eski_r_durum = dict(uyg.durum)
     eski_r_araclar = list(uyg.araclar)
     eski_r_parlama = uyg._parlama_bitis
@@ -1081,20 +1149,20 @@ def adimlar():
 
         lc.gm.centik_gorseli = sahte_centik_gorseli_r
 
-        # (a) Haftalık düşük (%10) + 5 saatlik yüksek (%80) -> kritik kilit, nokta KIRMIZI, alt çizgi YESIL
+        # (a) 5 saatlik düşük (%10) + haftalık yüksek (%80) -> kritik kilit, nokta KIRMIZI, alt çizgi YESIL
         uyg.durum = {
             "surum": 1,
             "claude": {
-                "bes_saat": {"kalan": 80, "resets_at": t25 + 3600},
-                "haftalik": {"kalan": 10, "resets_at": t25 + 86400},
+                "guncellendi": t25, "haftalik": {"kalan": 80, "resets_at": t25 + 3600},
+                "bes_saat": {"kalan": 10, "resets_at": t25 + 86400},
             },
             "codex": {
-                "bes_saat": {"kalan": 70, "resets_at": t25 + 3600},
-                "haftalik": {"kalan": 75, "resets_at": t25 + 86400},
+                "guncellendi": t25, "haftalik": {"kalan": 70, "resets_at": t25 + 3600},
+                "bes_saat": {"kalan": 75, "resets_at": t25 + 86400},
             },
             "antigravity": {
-                "bes_saat": {"kalan": 90, "resets_at": t25 + 3600},
-                "haftalik": {"kalan": 95, "resets_at": t25 + 86400},
+                "guncellendi": t25, "haftalik": {"kalan": 90, "resets_at": t25 + 3600},
+                "bes_saat": {"kalan": 95, "resets_at": t25 + 86400},
             },
         }
         uyg._centik_dongu_sifirla()
@@ -1108,13 +1176,13 @@ def adimlar():
             and r_args[3] == "Claude %10"
             and r_kwargs.get("vurgu_renk") == lc.YESIL
             and r_kwargs.get("aktif_nokta") == 0,
-            "haftalık %10 + 5 saatlik %80: kritik kilitte nokta KIRMIZI, alt çizgi YESIL",
+            "5 saatlik %10 + haftalık %80: kritik kilitte nokta KIRMIZI, alt çizgi YESIL",
         )
 
-        # (b) 5 saatlik düşük (%10) + haftalık yüksek (%80) -> kritik kilit, nokta YESIL, alt çizgi KIRMIZI
+        # (b) haftalık düşük (%10) + 5 saatlik yüksek (%80) -> kritik kilit, nokta YESIL, alt çizgi KIRMIZI
         uyg.durum["claude"] = {
-            "bes_saat": {"kalan": 10, "resets_at": t25 + 3600},
-            "haftalik": {"kalan": 80, "resets_at": t25 + 86400},
+            "guncellendi": t25, "haftalik": {"kalan": 10, "resets_at": t25 + 3600},
+            "bes_saat": {"kalan": 80, "resets_at": t25 + 86400},
         }
         uyg._centik_dongu_sifirla()
         yakalanan_r.clear()
@@ -1126,23 +1194,23 @@ def adimlar():
             and r_args[3] == "Claude %10"
             and r_kwargs.get("vurgu_renk") == lc.KIRMIZI
             and r_kwargs.get("aktif_nokta") == 0,
-            "5 saatlik %10 + haftalık %80: kritik kilitte nokta YESIL, alt çizgi KIRMIZI",
+            "haftalık %10 + 5 saatlik %80: kritik kilitte nokta YESIL, alt çizgi KIRMIZI",
         )
 
-        # (c) Çoklu araç 5 sn döngüsü: noktalar her aracın haftalık rengi, alt çizgi 5 saatlik rengi döner/karıştırır
+        # (c) Çoklu araç 5 sn döngüsü: noktalar her aracın 5 saatlik rengi, alt çizgi haftalık rengi döner/karıştırır
         uyg.durum = {
             "surum": 1,
             "claude": {
-                "bes_saat": {"kalan": 82, "resets_at": t25 + 3600},    # YESIL
-                "haftalik": {"kalan": 30, "resets_at": t25 + 86400},   # AMBER
+                "guncellendi": t25, "haftalik": {"kalan": 82, "resets_at": t25 + 3600},    # YESIL
+                "bes_saat": {"kalan": 30, "resets_at": t25 + 86400},   # AMBER
             },
             "codex": {
-                "bes_saat": {"kalan": 35, "resets_at": t25 + 3600},    # AMBER
-                "haftalik": {"kalan": 85, "resets_at": t25 + 86400},   # YESIL
+                "guncellendi": t25, "haftalik": {"kalan": 35, "resets_at": t25 + 3600},    # AMBER
+                "bes_saat": {"kalan": 85, "resets_at": t25 + 86400},   # YESIL
             },
             "antigravity": {
-                "bes_saat": {"kalan": 18, "resets_at": t25 + 3600},    # KIRMIZI (>=15, kritik kilit yok)
-                "haftalik": {"kalan": 17, "resets_at": t25 + 86400},   # KIRMIZI
+                "guncellendi": t25, "haftalik": {"kalan": 18, "resets_at": t25 + 3600},    # KIRMIZI (>=15, kritik kilit yok)
+                "bes_saat": {"kalan": 17, "resets_at": t25 + 86400},   # KIRMIZI
             },
         }
         uyg._centik_dongu_sifirla()
@@ -1165,13 +1233,13 @@ def adimlar():
             and yakalanan_r[2][1].get("aktif_nokta") == 1
             and yakalanan_r[3][1].get("vurgu_renk") == lc.KIRMIZI
             and yakalanan_r[3][1].get("aktif_nokta") == 2,
-            "çoklu araç 5 sn döngüsünde noktalar haftalık, alt çizgi 5 saatlik renkler arasında geçer",
+            "çoklu araç 5 sn döngüsünde noktalar 5 saatlik, alt çizgi haftalık renkler arasında geçer",
         )
 
-        # (d) Eksik haftalık (None) + bes_saat=80 -> nokta GRI, alt çizgi YESIL
+        # (d) Eksik 5 saatlik (None) + haftalik=80 -> nokta GRI, alt çizgi YESIL
         uyg.durum = {
             "surum": 1,
-            "claude": {"bes_saat": {"kalan": 80, "resets_at": t25 + 3600}},
+            "claude": {"guncellendi": t25, "haftalik": {"kalan": 80, "resets_at": t25 + 3600}},
         }
         uyg._centik_dongu_sifirla()
         yakalanan_r.clear()
@@ -1181,13 +1249,13 @@ def adimlar():
             r_args[2] == [lc.GRI, lc.GRI, lc.GRI]
             and r_kwargs.get("vurgu_renk") == lc.YESIL
             and r_args[3] == "Claude %80",
-            "eksik haftalık + bes_saat=80: nokta GRI, alt çizgi YESIL",
+            "eksik 5 saatlik + haftalik=80: nokta GRI, alt çizgi YESIL",
         )
 
-        # (e) Eksik bes_saat (None) + haftalik=80 -> nokta YESIL, alt çizgi GRI
+        # (e) Eksik haftalik (None) + bes_saat=80 -> nokta YESIL, alt çizgi GRI
         uyg.durum = {
             "surum": 1,
-            "claude": {"haftalik": {"kalan": 80, "resets_at": t25 + 86400}},
+            "claude": {"guncellendi": t25, "bes_saat": {"kalan": 80, "resets_at": t25 + 86400}},
         }
         uyg._centik_dongu_sifirla()
         yakalanan_r.clear()
@@ -1197,19 +1265,19 @@ def adimlar():
             r_args[2] == [lc.YESIL, lc.GRI, lc.GRI]
             and r_kwargs.get("vurgu_renk") == lc.GRI
             and r_args[3] == "Claude %80",
-            "eksik bes_saat + haftalik=80: nokta YESIL, alt çizgi GRI",
+            "eksik haftalik + bes_saat=80: nokta YESIL, alt çizgi GRI",
         )
 
-        # (f) Dolmuş haftalık (0%, gelecek reset) + bes_saat=60 -> kritik kilit, nokta KIRMIZI, alt çizgi YESIL
+        # (f) Dolmuş 5 saatlik (0%, gelecek reset) + haftalik=60 -> kritik kilit, nokta KIRMIZI, alt çizgi YESIL
         uyg.durum = {
             "surum": 1,
             "claude": {
-                "bes_saat": {"kalan": 60, "resets_at": t25 + 3600},
-                "haftalik": {"kalan": 0, "resets_at": t25 + 370},
+                "guncellendi": t25, "haftalik": {"kalan": 60, "resets_at": t25 + 3600},
+                "bes_saat": {"kalan": 0, "resets_at": t25 + 370},
             },
             "codex": {
-                "bes_saat": {"kalan": 75, "resets_at": t25 + 3600},
-                "haftalik": {"kalan": 80, "resets_at": t25 + 86400},
+                "guncellendi": t25, "haftalik": {"kalan": 75, "resets_at": t25 + 3600},
+                "bes_saat": {"kalan": 80, "resets_at": t25 + 86400},
             },
         }
         uyg._centik_dongu_sifirla()
@@ -1222,19 +1290,19 @@ def adimlar():
             and r_args[3] == "Claude 6dk"
             and r_kwargs.get("vurgu_renk") == lc.YESIL
             and r_kwargs.get("aktif_nokta") == 0,
-            "dolmuş haftalık + bes_saat=60: kritik kilitte nokta KIRMIZI, alt çizgi YESIL",
+            "dolmuş 5 saatlik + haftalik=60: kritik kilitte nokta KIRMIZI, alt çizgi YESIL",
         )
 
-        # (g) Dolmuş bes_saat (0%, gelecek reset) + haftalik=60 -> kritik kilit, nokta YESIL, alt çizgi KIRMIZI
+        # (g) Dolmuş haftalik (0%, gelecek reset) + bes_saat=60 -> kritik kilit, nokta YESIL, alt çizgi KIRMIZI
         uyg.durum = {
             "surum": 1,
             "claude": {
-                "bes_saat": {"kalan": 0, "resets_at": t25 + 370},
-                "haftalik": {"kalan": 60, "resets_at": t25 + 86400},
+                "guncellendi": t25, "haftalik": {"kalan": 0, "resets_at": t25 + 370},
+                "bes_saat": {"kalan": 60, "resets_at": t25 + 86400},
             },
             "codex": {
-                "bes_saat": {"kalan": 75, "resets_at": t25 + 3600},
-                "haftalik": {"kalan": 80, "resets_at": t25 + 86400},
+                "guncellendi": t25, "haftalik": {"kalan": 75, "resets_at": t25 + 3600},
+                "bes_saat": {"kalan": 80, "resets_at": t25 + 86400},
             },
         }
         uyg._centik_dongu_sifirla()
@@ -1247,7 +1315,7 @@ def adimlar():
             and r_args[3] == "Claude 6dk"
             and r_kwargs.get("vurgu_renk") == lc.KIRMIZI
             and r_kwargs.get("aktif_nokta") == 0,
-            "dolmuş bes_saat + haftalik=60: kritik kilitte nokta YESIL, alt çizgi KIRMIZI",
+            "dolmuş haftalik + bes_saat=60: kritik kilitte nokta YESIL, alt çizgi KIRMIZI",
         )
 
         # (h) Yenilenme parlaması (parliyor) alt çizgiyi YESIL zorlar; boş veri VURGU + GRI noktalar verir
@@ -1258,7 +1326,7 @@ def adimlar():
         kontrol(
             r_kwargs.get("vurgu_renk") == lc.YESIL
             and r_args[2] == [lc.YESIL, lc.YESIL, lc.GRI],
-            "parlama (parliyor) aktifken alt çizgi YESIL olur, noktalar haftalık rengini korur",
+            "parlama (parliyor) aktifken alt çizgi YESIL olur, noktalar 5 saatlik rengini korur",
         )
 
         uyg._parlama_bitis = 0.0
@@ -1280,6 +1348,90 @@ def adimlar():
         uyg.durum = eski_r_durum
         uyg.araclari_degistir(eski_r_araclar)
         uyg._centik_dongu_sifirla()
+        bekle(0.05)
+
+    # 26) Bayat ve "giriş gerekli" araçlar gerçeği saklamaz
+    eski_b_durum = dict(uyg.durum)
+    eski_b_araclar = list(uyg.araclar)
+    eski_b_notlar = dict(uyg.yenileme_notu)
+    eski_b_hata = getattr(yenileyici, "son_hata_turu", None)
+    eski_b_panel = lc.gm.panel_gorseli
+    eski_b_kart = lc.gm.kart_gorseli
+    try:
+        uyg.araclari_degistir(["claude", "codex", "antigravity"])
+        t26 = time.time()
+        hata_turu = {}
+        yenileyici.son_hata_turu = hata_turu.get
+        iki_gun = t26 - 2 * 86400 - 60
+        uyg.durum = {
+            "surum": 1,
+            "claude": {"kaynak": "otomatik", "guncellendi": iki_gun,
+                       "bes_saat": {"kalan": 41, "resets_at": t26 + 3600}},
+            "codex": {"kaynak": "Otomatik (agy)", "guncellendi": t26,
+                      "bes_saat": {"kalan": 70, "resets_at": t26 + 3600}},
+            "antigravity": {"kaynak": "Otomatik (agy)", "guncellendi": iki_gun,
+                            "bes_saat": {"kalan": 5, "resets_at": t26 - 60}},
+        }
+        uyg.yenileme_notu = {}
+        yakalanan = {}
+        lc.gm.panel_gorseli = lambda *a, **k: (yakalanan.update(panel=a[2]), eski_b_panel(*a, **k))[1]
+        lc.gm.kart_gorseli = lambda *a, **k: (yakalanan.update(kart=(a, k)), eski_b_kart(*a, **k))[1]
+
+        uyg._panel_ciz()
+        p = yakalanan["panel"]
+        kontrol(p["claude"].get("etiket") == "%41 · 2g" and p["claude"].get("bayat"), "bayat değer yaşıyla yazılır")
+        kontrol(p["antigravity"].get("etiket") == "? · 2g" and p["antigravity"]["bes_kalan"] is None,
+                "bayat ve reseti geçmiş araç '?' gösterir, 100 değil")
+        kontrol("etiket" not in p["codex"] and "bayat" not in p["codex"], "güncel araçta ek alan yok")
+
+        uyg._kart_ciz("antigravity")
+        a, k = yakalanan["kart"]
+        kontrol(a[5].get("deger_metni") == dil.t("kalan_bilinmiyor")
+                and a[5].get("alt_metin") == dil.t("reset_gecti_okunamadi")
+                and a[6][0] is None and not isinstance(a[6], dict),
+                "kartta bilinmeyen pencere açıkça yazılır, hiç okunmamış pencere 'veri yok' kalır")
+        kontrol(a[4][0].startswith("Otomatik (agy)") and a[4][1] == lc.AMBER, "bayat kaynak etiketi amber")
+        uyg._kart_ciz("codex")
+        kontrol(yakalanan["kart"][0][4][1] == lc.YESIL, "güncel 'Otomatik (agy)' kaynağı yeşil")
+
+        ozet = uyg._centik_arac_ozeti("antigravity", t26)
+        kontrol(ozet["metin"] == dil.t("centik_eski", ad="AGY") and ozet["renk"] == lc.GRI and not ozet["kritik"],
+                "bayat araç çentiği kilitlemez, gri '?' gösterir")
+        kontrol(uyg._arac_bes_saat_rengi("claude", t26) == lc.GRI and uyg._en_kotu(t26) == 70,
+                "bayat aracın noktası gri, en kötü hesabına girmez")
+
+        uyg.bildirim_gizle()
+        uyg._onceki_durum = {("antigravity", "bes_saat"): (5.0, t26 - 60, False),
+                             ("claude", "bes_saat"): (41.0, t26 + 3600, False)}
+        uyg._az_uyarildi.clear()
+        uyg._bildirim_kontrol(t26, az_kontrol_araclar=["antigravity", "claude"])
+        kontrol(not uyg.bildirim.winfo_viewable(), "bayat araç bildirim üretmez")
+
+        hata_turu["claude"] = "giris"
+        uyg._panel_ciz()
+        p = yakalanan["panel"]
+        kontrol(p["claude"]["etiket"] == dil.t("panel_giris") and p["claude"]["etiket_renk"] == lc.AMBER,
+                "giriş gereken araçta panel etiketi amber 'Giriş'")
+        ozet = uyg._centik_arac_ozeti("claude", t26)
+        kontrol(ozet["metin"] == dil.t("centik_giris", ad="Claude") and ozet["renk"] == lc.AMBER
+                and not ozet["kritik"], "giriş gereken araç çentikte amber")
+        uyg._kart_ciz("claude")
+        a, k = yakalanan["kart"]
+        kontrol(k["not_metni"] == dil.t("claude_giris_gerekli") and k["not_renk"] == lc.AMBER,
+                "claude kartında giriş notu")
+
+        del yenileyici.son_hata_turu
+        kontrol(not lc.giris_gerekli("claude"), "son_hata_turu yoksa None sayılır")
+    finally:
+        lc.gm.panel_gorseli = eski_b_panel
+        lc.gm.kart_gorseli = eski_b_kart
+        if eski_b_hata is not None:
+            yenileyici.son_hata_turu = eski_b_hata
+        elif hasattr(yenileyici, "son_hata_turu"):
+            del yenileyici.son_hata_turu
+        uyg.durum = eski_b_durum
+        uyg.yenileme_notu = eski_b_notlar
+        uyg.araclari_degistir(eski_b_araclar)
         bekle(0.05)
 
     # Gerçek ikinci süreç -> izole Windows event -> çalışan Tk paneli.

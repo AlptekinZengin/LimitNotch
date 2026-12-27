@@ -25,6 +25,8 @@ DURUM_DOSYASI = os.environ.get("LIMIT_CUBUGU_DOSYA") or os.path.join(VERI_KLASOR
 
 ARACLAR = ("claude", "codex", "antigravity")
 PENCERELER = ("bes_saat", "haftalik")
+# Bu süreden eski okuma "bayat" sayılır.
+BAYAT_SN = 900
 
 
 # Oku-değiştir-yaz yapan herkes bunu tutar (yenile() araç başına iş parçacığında çalışır).
@@ -142,10 +144,18 @@ def sayi(deger):
         return None
 
 
+def bayat_mi(bolum, simdi=None):
+    """Bölüm hiç okunmadıysa ya da son okuma BAYAT_SN'den eskiyse True."""
+    simdi = time.time() if simdi is None else simdi
+    guncel = sayi(bolum.get("guncellendi")) if isinstance(bolum, dict) else None
+    return guncel is None or simdi - guncel > BAYAT_SN
+
+
 def pencere_durumu(bolum, pencere, simdi=None):
     """Bir pencere için (kalan, resets_at, yenilendi_mi) döner. Veri yoksa kalan=None.
 
-    resets_at geçmişte kaldıysa pencere yenilenmiş sayılır: kalan=100.
+    resets_at geçmişte kaldıysa pencere yenilenmiş sayılır: kalan=100. Ama bölüm bayatsa
+    yeni değer bilinmiyordur: kalan=None.
     """
     simdi = time.time() if simdi is None else simdi
     if not isinstance(bolum, dict):
@@ -159,5 +169,7 @@ def pencere_durumu(bolum, pencere, simdi=None):
         return None, reset, False
     kalan = max(0.0, min(100.0, kalan))
     if reset is not None and reset <= simdi:
+        if bayat_mi(bolum, simdi):
+            return None, reset, False
         return 100.0, reset, True
     return kalan, reset, False

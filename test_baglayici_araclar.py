@@ -50,6 +50,13 @@ class BaglayiciAraclarTesti(unittest.TestCase):
         with mock.patch.object(yenileyici, "codex_komutu", side_effect=OSError("erişim yok")):
             self.assertFalse(codex.BAGLAYICI.bul())
 
+    def test_antigravity_agy_varsa_bulunur(self):
+        with mock.patch.object(yenileyici, "antigravity_hub_dosyalari", return_value=[]), \
+             mock.patch.object(yenileyici, "agy_komutu", return_value="agy.exe"), \
+             mock.patch.object(os.path, "isdir", return_value=False):
+            self.assertTrue(antigravity.BAGLAYICI.bul())
+
+    @mock.patch.object(yenileyici, "agy_komutu", new=lambda: None)
     def test_antigravity_bul(self):
         with mock.patch.object(yenileyici, "antigravity_hub_dosyalari", return_value=["a.json"]), \
              mock.patch.object(os.path, "isdir", return_value=False):

@@ -3,6 +3,8 @@
 - Claude: `claude -p /usage --output-format json`ı pencere açmadan çalıştırır. `/usage` Claude
   Code'un yerel komutudur (modele istek yok, jeton yok); 5 saatlik + haftalık yüzde ve yenilenme
   saatini ayrıştırıp durum.json'a yazar. Token / .credentials.json okunmaz; yetkiyi CLI yönetir.
+  Giriş bitmişse (hata metni ya da `claude auth status`) bu ayrıca bildirilir. Çubuk bir Claude
+  Code oturumundan başlatılmışsa o oturumun ortam değişkenleri claude'a geçirilmez.
 - Codex: `codex app-server`ı pencere açmadan başlatır, JSON-RPC ile `initialize` +
   `account/rateLimits/read` sorar, cevabı alır almaz sunucuyu kapatır.
   Token / auth.json / gizli HTTP uç noktası okunmaz; yetkiyi Codex'in kendisi yönetir.
@@ -11,16 +13,25 @@
   `RetrieveUserQuotaSummary` iki grup (Gemini, Claude/GPT) için 5 saatlik + haftalık kalan oranı
   verir; bu çağrı başarısızsa `GetUserStatus`tan yalnız 5 saatlik okunur, haftalık mevcut kalır.
   Her pencerede KALANI EN AZ olan grup gösterilir (`grup` alanı). Yalnız okuma çağrıları.
+  Bu yol başarısızsa (ör. Antigravity kapalı) `agy usage --json` denenir (pencere açmaz, jeton
+  harcamaz); o da olmaz ve Antigravity kapalıysa son çare `agy_gizli` ile arka planda açıp okur.
+
+Son okumanın hata türü `son_hata_turu(arac)` ile sorulur.
+
+Uygulama çalışırken (`hazir_ac`) claude ve codex süreçleri arka planda açık tutulup aynı
+süreçten yeniden sorulur (hazir_surec.py); bu yol başarısızsa yukarıdaki tek seferlik yol çalışır.
 
 Hiçbir fonksiyon kendiliğinden ya da döngüde çağrılmaz.
 Tek seferlik elle deneme:  py -3 yenileyici.py codex   |   py -3 yenileyici.py claude
 """
+import functools
 import glob
 import json
 import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,14 +43,51 @@ from datetime import datetime, timedelta
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import dil  # noqa: E402
 import durum_ortak as ortak  # noqa: E402
+import hazir_surec  # noqa: E402
 
 CODEX_ZAMAN_ASIMI = 9.0  # sn
 CODEX_KAYNAK = "Otomatik (yenilendi)"
+CODEX_TANITIM = {"clientInfo": {"name": "limitnotch", "title": "LimitNotch", "version": "1.0"}}
 CREATE_NO_WINDOW = 0x08000000
 
 
 class CodexHatasi(Exception):
     pass
+
+
+# ---------------------------------------------------------------- son okuma durumu
+_SON_HATA = {}  # arac -> "giris" | "diger" | None
+_SON_HATA_KILIDI = threading.Lock()
+
+
+def son_hata_turu(arac):
+    """Son okuma girişsizlikten başarısızsa "giris", başka hatayla "diger";
+    başarılıysa ya da hiç denenmediyse None. İstisna fırlatmaz."""
+    try:
+        with _SON_HATA_KILIDI:
+            return _SON_HATA.get(arac)
+    except Exception:
+        return None
+
+
+def _kayitli(arac):
+    """yenile_* sonucunu son_hata_turu için kaydeder."""
+    def sar(fn):
+        @functools.wraps(fn)
+        def ic(*args, **kw):
+            tur = "diger"
+            try:
+                basarili, mesaj = fn(*args, **kw)
+                if basarili:
+                    tur = None
+                elif mesaj == dil.t("claude_giris_gerekli"):
+                    tur = "giris"
+                return basarili, mesaj
+            finally:
+                with _SON_HATA_KILIDI:
+                    _SON_HATA[arac] = tur
+        return ic
+    return sar
 
 
 # ---------------------------------------------------------------- codex
@@ -197,8 +245,7 @@ def _codex_sorgula_tek(komut, zaman_asimi):
                 return m.get("result")
 
     try:
-        gonder({"id": 1, "method": "initialize",
-                "params": {"clientInfo": {"name": "limitnotch", "title": "LimitNotch", "version": "1.0"}}})
+        gonder({"id": 1, "method": "initialize", "params": CODEX_TANITIM})
         cevap_bekle(1)
         gonder({"method": "initialized"})
         gonder({"id": 2, "method": "account/rateLimits/read"})
@@ -237,6 +284,15 @@ class ClaudeHatasi(Exception):
     pass
 
 
+class ClaudeGirisHatasi(ClaudeHatasi):
+    pass
+
+
+_GIRIS_DESENI = re.compile(
+    r"failed to authenticate|claude auth login|/login\b|not logged in|"
+    r"oauth token (?:has )?(?:expired|been revoked)", re.I)
+
+
 CLAUDE_ZAMAN_ASIMI = 25.0  # sn (ölçülen: ~1.5-4 sn)
 CLAUDE_KAYNAK = "Otomatik (yenilendi)"
 # `/usage` Claude Code'un yerel komutudur: modele istek atmaz, jeton harcamaz (total_cost_usd = 0).
@@ -260,6 +316,32 @@ def claude_komutu():
         return yol
     aday = os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
     return aday if os.path.isfile(aday) else None
+
+
+def claude_ortami():
+    """claude alt sürecine verilecek ortam; None = olduğu gibi devral.
+
+    Çubuk bir Claude Code oturumundan başlatılmışsa o oturuma özgü değişkenler çıkarılır
+    (CLAUDE_CONFIG_DIR kalır).
+    """
+    if "CLAUDECODE" not in os.environ:
+        return None
+    return {k: v for k, v in os.environ.items()
+            if k.upper() not in ("CLAUDECODE", "ANTHROPIC_BASE_URL")
+            and not k.upper().startswith(("CLAUDE_CODE_", "CLAUDE_AGENT_"))}
+
+
+def _claude_girissiz_mi(komut, zaman_asimi):
+    """`claude auth status` "loggedIn": false diyorsa True. Yalnız bu alan okunur."""
+    if zaman_asimi <= 0:
+        return False
+    try:
+        s = subprocess.run([komut, "auth", "status"], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=zaman_asimi, cwd=tempfile.gettempdir(), env=claude_ortami(),
+                           creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+        return json.loads(s.stdout.decode("utf-8", "replace")).get("loggedIn") is False
+    except Exception:
+        return False
 
 
 def _saat_dilimi(ad):
@@ -340,7 +422,8 @@ def claude_sorgula(zaman_asimi=CLAUDE_ZAMAN_ASIMI, komut=None):
             break
         try:
             s = subprocess.run(temel + ek, stdin=subprocess.DEVNULL, capture_output=True,
-                               timeout=kalan, cwd=tempfile.gettempdir(), creationflags=bayrak)
+                               timeout=kalan, cwd=tempfile.gettempdir(), creationflags=bayrak,
+                               env=claude_ortami())
         except subprocess.TimeoutExpired:
             raise ClaudeHatasi(dil.t("zaman_asimi_sn", sn=f"{zaman_asimi:.0f}"))
         except OSError as h:
@@ -352,8 +435,15 @@ def claude_sorgula(zaman_asimi=CLAUDE_ZAMAN_ASIMI, komut=None):
             veri = None
         if isinstance(veri, dict):
             if veri.get("is_error"):
-                raise ClaudeHatasi(dil.t("claude_hata_dondu", detay=str(veri.get("result"))[:80]))
-            return veri.get("result") or ""
+                detay = str(veri.get("result"))
+                sinif = ClaudeGirisHatasi if _GIRIS_DESENI.search(detay) else ClaudeHatasi
+                raise sinif(dil.t("claude_hata_dondu", detay=detay[:80]))
+            metin = veri.get("result") or ""
+            # Limit satırı yoksa (ör. yalnız "Estimated cost") sebep bitmiş giriş olabilir.
+            if (not any(d.search(str(metin)) for d in _SATIR_DESENI.values())
+                    and _claude_girissiz_mi(komut, bitis - time.time())):
+                raise ClaudeGirisHatasi(dil.t("claude_giris_gerekli"))
+            return metin
         hata = (s.stderr.decode("utf-8", "replace").strip() or cikti or dil.t("claude_cikis_kodu", kod=s.returncode))
         son_hata = hata.splitlines()[0][:80] if hata else son_hata
     raise ClaudeHatasi(son_hata)
@@ -385,7 +475,21 @@ def antigravity_hub_dosyalari(desen=None):
     return sorted(glob.glob(desen or ANTIGRAVITY_HUB_DESENI), key=mtime, reverse=True)
 
 
+KAPI_ZAMAN_ASIMI = 0.15  # sn; yerel açık kapı birkaç ms'de cevap verir
+
+
+def _kapi_acik_mi(port):
+    """Yerel kapı dinleniyor mu? Windows kapalı kapıda ~2 sn oyalandığı için kısa süreyle bakılır."""
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), KAPI_ZAMAN_ASIMI).close()
+        return True
+    except OSError:
+        return False
+
+
 def _antigravity_rpc(port, csrf, yontem, zaman_asimi):
+    if not _kapi_acik_mi(port):
+        raise ConnectionRefusedError(f"kapı kapalı: {port}")
     istek = urllib.request.Request(
         f"http://127.0.0.1:{int(port)}{_AG_SERVIS}{yontem}", data=_AG_GOVDE, method="POST",
         headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1",
@@ -619,12 +723,219 @@ def antigravity_ayristir(veri):
     return alanlar
 
 
+# ---------------------------------------------------------------- antigravity: agy komutu
+AGY_ZAMAN_ASIMI = 20.0  # sn
+
+
+def agy_komutu():
+    """Kurulu agy CLI'nin yolu; yoksa None."""
+    yol = shutil.which("agy")
+    if yol:
+        return yol
+    yerel = os.environ.get("LOCALAPPDATA")
+    aday = os.path.join(yerel, "agy", "bin", "agy.exe") if yerel else None
+    return aday if aday and os.path.isfile(aday) else None
+
+
+def agy_cevir(veri):
+    """`agy usage --json` çıktısını antigravity_ayristir'ın okuduğu biçime çevirir."""
+    try:
+        if veri["status"] != "SUCCESS":
+            raise AntigravityHatasi(dil.t("agy_yanit_gecersiz"))
+        def oran(b):
+            # Boş alanlar çıktıda yer almıyor (dolu limitte reset_time yok). Oran yok ama reset
+            # varsa limit bitmiştir; yoksa pencere atlanır ve öteki grubun %100'ü gösterilirdi.
+            o = b.get("remaining_fraction")
+            return 0.0 if o is None and b.get("reset_time") else o
+
+        return {"groups": [
+            {"displayName": g.get("name"), "buckets": [
+                {"window": b.get("window"), "remainingFraction": oran(b),
+                 "resetTime": b.get("reset_time")} for b in g.get("buckets") or []]}
+            for g in veri["command"]["data"]["groups"]]}
+    except (KeyError, TypeError, AttributeError):
+        raise AntigravityHatasi(dil.t("agy_yanit_gecersiz"))
+
+
+AGY_KAPANIS_SN = 10.0  # cevaptan sonra agy'nin kendiliğinden kapanması için
+
+
+def _agy_calistir(komut, zaman_asimi):
+    """agy çıktısını döner; JSON tamamlanınca sürecin kapanmasını beklemez (~0,5 sn kazanç).
+
+    Süre dolarsa süreç kapatılır ve subprocess.TimeoutExpired fırlatılır."""
+    surec = subprocess.Popen(
+        [komut, "usage", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, cwd=tempfile.gettempdir(),
+        creationflags=CREATE_NO_WINDOW if os.name == "nt" else 0)
+    satirlar = queue.Queue()
+
+    def oku():
+        try:
+            with surec.stdout:
+                for satir in iter(surec.stdout.readline, b""):
+                    satirlar.put(satir)
+        except Exception:
+            pass
+        satirlar.put(None)
+
+    def bitir():
+        try:
+            surec.wait(timeout=AGY_KAPANIS_SN)
+        except subprocess.TimeoutExpired:
+            surec.kill()
+            surec.wait()
+
+    threading.Thread(target=oku, daemon=True).start()
+    bitis = time.monotonic() + zaman_asimi
+    cikti = b""
+    while True:
+        try:
+            satir = satirlar.get(timeout=max(0.0, bitis - time.monotonic()))
+        except queue.Empty:
+            surec.kill()
+            surec.wait()
+            raise subprocess.TimeoutExpired(komut, zaman_asimi)
+        if satir is not None:
+            cikti += satir
+            try:
+                json.loads(cikti.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+        threading.Thread(target=bitir, daemon=True).start()
+        return cikti
+
+
+def agy_sorgula(zaman_asimi=AGY_ZAMAN_ASIMI, komut=None):
+    """`agy usage --json`ı pencere açmadan çalıştırır (jeton harcamaz). Hata: AntigravityHatasi."""
+    komut = komut or agy_komutu()
+    if not komut:
+        raise AntigravityHatasi(dil.t("agy_baglanamadi"))
+    try:
+        cikti = _agy_calistir(komut, zaman_asimi)
+    except subprocess.TimeoutExpired:
+        raise AntigravityHatasi(dil.t("zaman_asimi_sn", sn=f"{zaman_asimi:.0f}"))
+    except OSError as h:
+        raise AntigravityHatasi(type(h).__name__)
+    try:
+        veri = json.loads(cikti.decode("utf-8", "replace"))
+    except ValueError:
+        raise AntigravityHatasi(dil.t("agy_yanit_gecersiz"))
+    return agy_cevir(veri)
+
+
+# Gerçek hub sorgusu; dışarıdan değiştirilmişse agy süreci kendiliğinden başlatılmaz.
+_HUB_SORGUSU = antigravity_sorgula
+
+
+# ---------------------------------------------------------------- hazır tutulan süreçler
+HAZIR_ZAMAN_ASIMI = 8.0  # sn; aşılırsa tek seferlik yola geçilir
+# Testte yamalanmışsa hazır yol kullanılmaz.
+_TEK_CODEX = codex_sorgula
+_TEK_CLAUDE = claude_sorgula
+_HAZIR_ACIK = False  # yalnız uygulama çalışırken (hazir_ac)
+
+
+def _codex_iste(oturum, yontem, params=None):
+    istek = {"id": oturum.yeni_id(), "method": yontem}
+    if params is not None:
+        istek["params"] = params
+    oturum.gonder(istek)
+    m = oturum.cevap(lambda m: m.get("id") == istek["id"])
+    if "error" in m:
+        raise CodexHatasi(dil.t("codex_hata_dondu", mesaj=m["error"]))
+    return m.get("result")
+
+
+def _codex_tanit(oturum):
+    _codex_iste(oturum, "initialize", CODEX_TANITIM)
+    oturum.gonder({"method": "initialized"})
+
+
+_HAZIR = {"codex": hazir_surec.HazirSurec(_codex_tanit), "claude": hazir_surec.HazirSurec()}
+
+
+def hazir_ac():
+    """Hazır tutulan süreçleri etkinleştirir (LIMIT_CUBUGU_HAZIR=0 kapalı bırakır)."""
+    global _HAZIR_ACIK
+    _HAZIR_ACIK = os.environ.get("LIMIT_CUBUGU_HAZIR", "1") != "0"
+
+
+def hazir_kapat():
+    """Açık süreçleri kapatır; bundan sonra yenisi açılmaz."""
+    hazir_surec.hepsini_kapat()
+
+
+def _codex_hazir_sorgula():
+    komut = codex_komutu()
+    if not komut:
+        raise CodexHatasi(dil.t("codex_bulunamadi"))
+
+    def islem(oturum):
+        ham = _codex_iste(oturum, "account/rateLimits/read")
+        codex_ayristir(ham)  # kullanılabilir limit yoksa süreç kapatılır
+        return ham
+
+    return _HAZIR["codex"].sor(komut + ["app-server"], islem, HAZIR_ZAMAN_ASIMI)
+
+
+def _claude_hazir_komutu():
+    komut = claude_komutu()
+    if not komut:
+        raise ClaudeHatasi(dil.t("claude_komut_yok"))
+    return [komut, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+            "--verbose", "--no-session-persistence"] + CLAUDE_HIZLI_BAYRAKLAR
+
+
+def _claude_hazir_sorgula():
+    def islem(oturum):
+        # /usage dışında hiçbir şey gönderilmez: yerel komut, jeton harcamaz.
+        oturum.gonder({"type": "user", "message": {"role": "user", "content": "/usage"}})
+        m = oturum.cevap(lambda m: m.get("type") == "result")
+        if m.get("is_error"):
+            raise ClaudeHatasi(dil.t("claude_hata_dondu", detay=str(m.get("result"))[:80]))
+        metin = m.get("result")
+        claude_ayristir(metin)  # limit satırı yoksa süreç kapatılır
+        return metin
+
+    return _HAZIR["claude"].sor(_claude_hazir_komutu(), islem, HAZIR_ZAMAN_ASIMI,
+                                env=claude_ortami(), cwd=tempfile.gettempdir())
+
+
+def _yedekli(arac, hazir_sorgu, tek_sorgu, ayristir):
+    """Önce hazır süreçten sorar; olmazsa tek seferlik yol (hata mesajları oradan gelir)."""
+    def sorgu():
+        hazir = _HAZIR[arac]
+        dustu = False
+        if hazir.denenebilir():
+            try:
+                sonuc = hazir_sorgu()
+                hazir.basarili()
+                return sonuc
+            except Exception:
+                dustu = True
+        if hazir_surec.kapandi():  # çıkışta yeni süreç açma
+            raise hazir_surec.SurecHatasi("kapanıyor")
+        sonuc = tek_sorgu()
+        if dustu:
+            ayristir(sonuc)
+            hazir.yedek_kurtardi()
+        return sonuc
+    return sorgu
+
+
 # ---------------------------------------------------------------- araç başına yenileme
+@_kayitli("claude")
 def yenile_claude(yol=None, sorgu=None):
     """`claude -p /usage` ile canlı okur; başarısızsa durum.json'daki mevcut veriye dokunmaz."""
-    sorgu = sorgu or claude_sorgula
+    if sorgu is None:
+        sorgu = claude_sorgula
+        if _HAZIR_ACIK and sorgu is _TEK_CLAUDE:
+            sorgu = _yedekli("claude", _claude_hazir_sorgula, sorgu, claude_ayristir)
     try:
         alanlar = claude_ayristir(sorgu())
+    except ClaudeGirisHatasi:
+        return False, dil.t("claude_giris_gerekli")
     except ClaudeHatasi as h:
         return False, dil.t("claude_okunamadi", detay=h)
     except Exception as h:
@@ -635,17 +946,31 @@ def yenile_claude(yol=None, sorgu=None):
     return True, dil.t("claude_yenilendi")
 
 
-def yenile_antigravity(yol=None, sorgu=None):
+@_kayitli("antigravity")
+def yenile_antigravity(yol=None, sorgu=None, agy_sorgu=None):
     """Canlı Antigravity kotasını okur; başarısızsa durum.json'daki mevcut veriye dokunmaz.
 
+    Sıra: hub, `agy usage --json`, (yalnız kapalıysa) agy_gizli. `sorgu` verilmişse agy ve
+    agy_gizli gerçekten çalıştırılmaz (agy yalnız `agy_sorgu` verilmişse denenir).
     Haftalık bilgi gelmezse yalnız 5 saatlik güncellenir, haftalık mevcut değerinde kalır.
     """
-    gizli = False
+    gizli = cli = False
+    if agy_sorgu is None and sorgu is None and antigravity_sorgula is _HUB_SORGUSU:
+        agy_sorgu = agy_sorgula
     sorgu_fn = antigravity_sorgula if sorgu is None else sorgu
     try:
         alanlar = antigravity_ayristir(sorgu_fn())
     except AntigravityHatasi as h:
-        if any(k in str(h).lower() for k in ("kapalı", "closed")):
+        alanlar = None
+        if agy_sorgu is not None:
+            try:
+                alanlar = antigravity_ayristir(agy_sorgu())
+                cli = True
+            except Exception:
+                pass  # agy de olmadı: aşağıda hub hatasına göre davran
+        if alanlar is None:
+            if not any(k in str(h).lower() for k in ("kapalı", "closed")):
+                return False, dil.t("agy_okunamadi", detay=h)
             veri = None
             if sorgu is None:
                 try:
@@ -662,21 +987,25 @@ def yenile_antigravity(yol=None, sorgu=None):
             except Exception as h2:
                 return False, dil.t("agy_okunamadi", detay=type(h2).__name__)
             gizli = True
-        else:
-            return False, dil.t("agy_okunamadi", detay=h)
     except Exception as h:
         return False, dil.t("agy_okunamadi", detay=type(h).__name__)
-    alanlar["kaynak"] = dil.t("kaynak_otomatik_gizli" if gizli else "kaynak_otomatik_yenilendi")
+    alanlar["kaynak"] = dil.t("kaynak_otomatik_cli" if cli else
+                              "kaynak_otomatik_gizli" if gizli else "kaynak_otomatik_yenilendi")
     if not ortak.guncelle("antigravity", alanlar, yol or ortak.DURUM_DOSYASI):
         return False, dil.t("agy_yazilamadi")
     if "haftalik" not in alanlar:
         return True, dil.t("agy_bes_saat_yenilendi")
-    return True, dil.t("agy_gizli_yenilendi" if gizli else "agy_yenilendi")
+    return True, dil.t("agy_cli_yenilendi" if cli else
+                       "agy_gizli_yenilendi" if gizli else "agy_yenilendi")
 
 
+@_kayitli("codex")
 def yenile_codex(yol=None, sorgu=None):
     """Başarılıysa durum.json'daki codex bölümünü günceller; değilse mevcut veriye dokunmaz."""
-    sorgu = sorgu or codex_sorgula
+    if sorgu is None:
+        sorgu = codex_sorgula
+        if _HAZIR_ACIK and sorgu is _TEK_CODEX:
+            sorgu = _yedekli("codex", _codex_hazir_sorgula, sorgu, codex_ayristir)
     try:
         alanlar = codex_ayristir(sorgu())
     except CodexHatasi as h:

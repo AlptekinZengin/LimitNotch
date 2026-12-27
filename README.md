@@ -37,9 +37,9 @@ You can also launch without a console window via `baslat.vbs` or `Limit-Cubugu.c
 
 | Tool | Status | How limits are read |
 |---|---|---|
-| **Claude Code** | Stable | Runs `claude -p /usage --output-format json` (official CLI; credentials untouched) |
-| **Codex** | Stable | Queries local `codex app-server` JSON-RPC (`account/rateLimits/read`) |
-| **Antigravity** | Experimental | Reads local daemon port (`hub_*.json` + `RetrieveUserQuotaSummary`). If the desktop app is closed, LimitNotch launches it on a hidden Windows desktop with a separate profile, reads the quota and closes it again (~7 s, at most every 10 min; disable with `LIMIT_CUBUGU_AGY_GIZLI=0`). |
+| **Claude Code** | Stable | Runs `claude -p /usage --output-format json` (official CLI; credentials untouched), kept ready in the background |
+| **Codex** | Stable | Queries local `codex app-server` JSON-RPC (`account/rateLimits/read`), kept ready in the background |
+| **Antigravity** | Experimental | Reads local daemon port (`hub_*.json` + `RetrieveUserQuotaSummary`). If the desktop app is closed, it runs `agy usage --json` (official CLI, no tokens spent). If that fails too, LimitNotch launches the app on a hidden Windows desktop with a separate profile, reads the quota and closes it again (~7 s, at most every 10 min; disable with `LIMIT_CUBUGU_AGY_GIZLI=0`). |
 | **GitHub Copilot** | Experimental | Runs official GitHub CLI `gh api copilot_internal/user` (undocumented endpoint; monthly quota) |
 
 > **Why is Cursor not supported?**
@@ -62,7 +62,7 @@ If you run LimitNotch from Python source, you can optionally mirror Claude Code'
 
 ## Troubleshooting
 
-- **Antigravity says "closed":** Make sure the Antigravity desktop application is running. Running only the `agy` CLI does not publish a local CSRF file.
+- **Antigravity says "closed":** While the app is closed, limits are read with `agy usage`, so the `agy` CLI must be installed and signed in. Otherwise, open the Antigravity desktop app.
 - **Copilot not shown:** Ensure GitHub CLI (`gh`) is installed and signed in (`gh auth login`), then right-click the panel → **Select tools…** to enable Copilot.
 - **Tool not detected on first launch:** Verify the CLI is on `PATH` (or installed in its standard location) and re-open **Select tools…**.
 

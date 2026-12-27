@@ -1,13 +1,16 @@
 """Limit Çubuğu - üst orta kamera hizası (Dinamik Ada) limit göstergesi (Claude · Codex · Antigravity).
 
 Yalnızca standart kütüphane (tkinter) kullanır. Veri kaynağı yerel durum.json'dur.
-durum.json açılışta bir kez okunur; ardından arka planda otomatik yenilenir (5 dk'da bir,
-pilde 15 dk, hatada artan bekleme; LIMIT_CUBUGU_OTOMATIK=0 kapatır) veya kullanıcı
+durum.json açılışta bir kez okunur; ardından arka planda otomatik yenilenir (2 dk'da bir,
+pilde 5 dk, hatada artan bekleme, reset saati geçince hemen; LIMIT_CUBUGU_OTOMATIK=0 kapatır) veya kullanıcı
 "Yenile" yaptığında güncellenir (bkz. otomatik.py, yenileyici.py).
 Araçlar baglayicilar/ kayıt defterinden gelir ve kullanıcı seçimine göre gösterilir.
 İlk açılışta "Araçları bağla" seçim penceresi açılır; sonra panelde sağ tıkla değiştirilebilir.
 """
 import ctypes
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import hashlib
 import json
 import math
@@ -19,7 +22,7 @@ import time
 import tkinter as tk
 from datetime import datetime, timedelta
 
-from PIL import ImageTk
+from PIL import Image, ImageTk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import baglayicilar  # noqa: E402
@@ -53,6 +56,7 @@ OPAKLIK = 1.0
 VURGU = "#38BDF8"
 ADA_MS, KART_MS, DOLUM_MS = 160, 130, 200
 KARE_MS = 16
+NEFES_KARE_MS = 80  # yavaş nefes için yeterli; boşta işlemciyi yormaz
 ACILMA_GECIKMESI = 0.18   # sn (~180 ms)
 KAPANMA_GECIKMESI = 0.50  # sn
 YOKLAMA_MS = 50
@@ -61,6 +65,8 @@ CENTIK_DONGU_SN = 5.0
 CENTIK_GECIS_SN = 0.35
 CENTIK_KRITIK_ESIK = 15.0
 CENTIK_GECIS_KARE_SN = 1.0 / 30.0
+OTOMATIK_BASLANGIC_SN = 3.0
+FARE_TAZELIK_SN = 15.0  # fare gelince son denemesi bundan eskiyse okunur
 
 GUNLER = ["Pzt", "Sal", "Çar", "Per", "Cum", "Cmt", "Paz"]
 FONT = "Segoe UI"
@@ -151,6 +157,25 @@ def kisa_sure_metni(saniye):
     if dk:
         return dil.t("ksure_dk", dk=dk)
     return dil.t("ksure_az")
+
+
+def giris_gerekli(arac):
+    """Son okuma "giriş gerekli" ile başarısız olduysa True."""
+    fn = getattr(yenileyici, "son_hata_turu", None)
+    if not callable(fn):
+        return False
+    try:
+        return fn(arac) == "giris"
+    except Exception:
+        return False
+
+
+def veri_var(bolum, pencere=None):
+    """Bölümde (ya da verilen pencerede) daha önce okunmuş bir değer var mı?"""
+    if not isinstance(bolum, dict):
+        return False
+    return any(isinstance(bolum.get(p), dict) and ortak.sayi(bolum[p].get("kalan")) is not None
+               for p in ((pencere,) if pencere else ortak.PENCERELER))
 
 
 def _win32_tus_basili(vk):
@@ -451,6 +476,12 @@ def tek_ornek():
 class LimitCubugu:
     def __init__(self, kok, baslangic_sn=None, araclar=None):
         self.kok = kok
+        self._nefes_kareleri = OrderedDict()
+        self._cizer = ThreadPoolExecutor(max_workers=1)
+        self._bekleyen = {}
+        self._isler = {}
+        self._cizim_saatleri = {}
+        self._surum = {"kart": 0, "panel": 0}
         self.olcek = max(1.0, kok.winfo_fpixels("1i") / 96.0)
         o = self.olcek
 
@@ -458,7 +489,8 @@ class LimitCubugu:
         self.centik_g = int(168 * o)
         self.centik_y = int(24 * o)
 
-        self.araclar = list(araclar) if araclar else secim.etkin_kimlikler(ortak.oku())
+        self.durum = ortak.oku()
+        self.araclar = list(araclar) if araclar else secim.etkin_kimlikler(self.durum)
         if not self.araclar:
             self.araclar = list(ortak.ARACLAR)
 
@@ -500,7 +532,6 @@ class LimitCubugu:
         self._son_kart_img = None
         self._son_bildirim_img = None
 
-        self.durum = ortak.oku()  # açılışta bir kez; sonrası Yenile (elle/otomatik)
         self.son_monitor_kontrol = 0.0
 
         # Bildirim (toast), yeşil yenilenme parlaması ve az-limit uyarı takibi
@@ -523,6 +554,7 @@ class LimitCubugu:
         self.yenileme_notu = {}
         self._yenileme_kuyrugu = queue.Queue()
         self.otomatik = otomatik.OtomatikPlan()
+        self._fare_ustunde = False
         self._otomatik_baslangic = time.time()
         self.otomatik_acik = os.environ.get("LIMIT_CUBUGU_OTOMATIK", "1") != "0"
         self._ag_son_pid = None
@@ -570,7 +602,7 @@ class LimitCubugu:
         self._yokla()
         self._saniyelik()
         self.kok.bind("<Destroy>", self._animasyon_durdur, add="+")
-        self._animasyon_adim()
+        self._uyandir()
 
     def _panel_olcu_hesapla(self):
         o = self.olcek
@@ -591,6 +623,16 @@ class LimitCubugu:
 
     def _tuvale_gorsel_koy(self, tuval, attr_foto, attr_id, pil_img):
         """3× supersampled PIL görselini titreşimsiz ve bellek sızıntısız Tk tuvaline yazar."""
+        # Ada animasyonunda pencere değişir, fotoğraf panel boyunda kalır.
+        if tuval is self.tuval and self._ada_bas is not None:
+            tampon = Image.new("RGBA", (self.panel_g, self.panel_y))
+            tampon.paste(pil_img)
+            pil_img = tampon
+        foto = getattr(self, attr_foto, None)
+        if (foto and (foto.width(), foto.height()) == pil_img.size
+                and tuval.find_withtag(getattr(self, attr_id))):
+            foto.paste(pil_img)
+            return
         foto = ImageTk.PhotoImage(pil_img)
         setattr(self, attr_foto, foto)
         img_id = getattr(self, attr_id, None)
@@ -602,30 +644,88 @@ class LimitCubugu:
             setattr(self, attr_id, img_id)
 
     def _animasyon_durdur(self, e):
+        if e.widget is self.kok:
+            self._cizer.shutdown(wait=False, cancel_futures=True)
+            for kimlik in (self._yoklama_id, self._saniye_id, *self._cizim_saatleri.values()):
+                self.kok.after_cancel(kimlik)
         if e.widget is self.kok and self._animasyon_id is not None:
             self.kok.after_cancel(self._animasyon_id)
             self._animasyon_id = None
 
+    def _cizim_iste(self, tur, arka, fn, *args, **kwargs):
+        # Her yüzey için bir çalışan ve yalnız en son istek. Tk ana iş parçacığında kalır.
+        if not arka:
+            self._iptal(tur)
+            self._goster(tur, fn(*args, **kwargs))
+            return
+        self._bekleyen[tur] = (copy_context(), fn, args, kwargs)
+        if tur not in self._isler:
+            self._cizimi_baslat(tur)
+
+    def _iptal(self, tur):
+        self._surum[tur] += 1
+        self._bekleyen.pop(tur, None)
+
+    def _cizimi_baslat(self, tur):
+        baglam, fn, args, kwargs = self._bekleyen.pop(tur)
+        self._isler[tur] = self._cizer.submit(baglam.run, fn, *args, **kwargs)
+        self._cizim_saatleri[tur] = self.kok.after(5, self._cizimi_al, tur, self._surum[tur])
+
+    def _cizimi_al(self, tur, surum):
+        islem = self._isler[tur]
+        if not islem.done():
+            self._cizim_saatleri[tur] = self.kok.after(5, self._cizimi_al, tur, surum)
+            return
+        self._cizim_saatleri.pop(tur)
+        self._isler.pop(tur)
+        if tur in self._bekleyen:
+            self._cizimi_baslat(tur)
+        if self._surum[tur] == surum:
+            self._goster(tur, islem.result())
+
+    def _goster(self, tur, sonuc):
+        img, hitboxes = sonuc
+        if tur == "panel":
+            self._panel_hitboxes = hitboxes
+            self._son_panel_img = img
+            self._tuvale_gorsel_koy(self.tuval, "_panel_foto", "_panel_img_id", img)
+        else:
+            if not getattr(self, "_kart_hazir", True) and self._kart_bas is not None:
+                t = (time.perf_counter() - self._kart_bas) * 1000 / KART_MS
+                self.kart.attributes("-alpha", OPAKLIK * ease_out(t))
+            self._kart_hazir = True
+            self._kart_hitboxes = hitboxes
+            self._yenile_alan = hitboxes.get("yenile")
+            self._son_kart_img = img
+            self._tuvale_gorsel_koy(self.kart_tuval, "_kart_foto", "_kart_img_id", img)
+
     def _ada_baslat(self, hedef):
+        self._iptal("panel")
+        if self._animasyon_id is not None:
+            self.kok.after_cancel(self._animasyon_id)
+            self._animasyon_id = None
+        self._uyandir()
+        self._panel_anahtar = None
         self._ada_ilk = self._ada_deger
         self._ada_hedef = hedef
         self._ada_bas = time.perf_counter()
         self._ada_ciz()
 
-    def _ada_ciz(self):
+    def _ada_ciz(self, arka=False):
         t = self._ada_deger
         g = round(self.centik_g + (self.panel_g - self.centik_g) * t)
         y = round(self.centik_y + (self.panel_y - self.centik_y) * t)
-        self._konumla(g, y)
+        self._konumla(g, y, bekle=False)
         self.tuval.config(width=g, height=y)
         if self._ada_bas is None:
-            self._yeniden_ciz()
+            self._yeniden_ciz(arka)
             return
         # Geçişte 3× pürüzsüz tek kabuk çizilir; yazılar dar alanda üst üste binmez.
         img = gm.gecis_gorseli(g, y, vurgu_renk=self._centik_vurgu)
         self._tuvale_gorsel_koy(self.tuval, "_panel_foto", "_panel_img_id", img)
 
     def _dolum_baslat(self):
+        self._uyandir()
         self._dolum_bas = time.perf_counter()
         self._dolum = 0.0
 
@@ -638,9 +738,12 @@ class LimitCubugu:
             self._ada_deger = self._ada_ilk + (self._ada_hedef - self._ada_ilk) * ease_out(t)
             if t >= 1:
                 self._ada_bas = None
-            self._ada_ciz()
+            self._ada_ciz(arka=True)
         elif self.yenileniyor:
-            self._yeniden_ciz()
+            if self.acik and self._dolum_bas is not None:
+                self._panel_ciz(arka=True)
+            else:
+                self._yeniden_ciz(arka=True)
         elif not self.acik:
             dongu_tetik = self._centik_dongu_adim_degisti(simdi)
             gecis_suruyor = self._centik_gecis_bas is not None
@@ -658,25 +761,35 @@ class LimitCubugu:
                 periyot = 1.2 if parliyor else 4.0
                 nefes_adim = round((1.0 + math.sin(simdi * math.tau / periyot)) / 2.0, 2)
                 if nefes_adim != self._son_nefes:
-                    self._son_nefes = nefes_adim
-                    self._centik_ciz(saat=simdi)
+                    self._centik_ciz(saat=simdi, nefes_karesi=not parliyor)
         if self.kart_arac:
             if self._kart_bas is not None:
                 t = (simdi - self._kart_bas) * 1000 / KART_MS
                 e = ease_out(t)
                 x, y = self._kart_hedef
-                self.kart.attributes("-alpha", OPAKLIK * e)
+                if self._kart_hazir:
+                    self.kart.attributes("-alpha", OPAKLIK * e)
                 self.kart.geometry(geometri_metni(self.kart_g, self.kart_y, x,
                                                   y - round(6*self.olcek*(1-e))))
-                if t >= 1:
+                if t >= 1 and self._kart_hazir:
                     self._kart_bas = None
             if self._dolum_bas is not None:
                 t = (simdi - self._dolum_bas) * 1000 / DOLUM_MS
                 self._dolum = ease_out(t)
                 if t >= 1:
                     self._dolum_bas = None
-                self._kart_ciz(self.kart_arac)
-        self._animasyon_id = self.kok.after(KARE_MS, self._animasyon_adim)
+                self._kart_ciz(self.kart_arac, arka=True)
+        hareket = (self._ada_bas is not None or self._kart_bas is not None
+                   or self._dolum_bas is not None or self.yenileniyor
+                   or self._centik_gecis_bas is not None or time.time() < self._parlama_bitis)
+        if hareket or not self.acik:
+            hizli = self._ada_bas is not None or self._kart_bas is not None or self._dolum_bas is not None
+            gecikme = KARE_MS if hizli or self._centik_gecis_bas is not None else (30 if hareket else NEFES_KARE_MS)
+            self._animasyon_id = self.kok.after(gecikme, self._animasyon_adim)
+
+    def _uyandir(self):
+        if self._animasyon_id is None:
+            self._animasyon_id = self.kok.after(KARE_MS, self._animasyon_adim)
 
     def _tarama_ciz(self, c, g):
         o = self.olcek
@@ -748,13 +861,14 @@ class LimitCubugu:
         """Aktif monitörün çalışma alanı (görev çubuğu hariç): (sol, üst, sağ, alt)."""
         return self.secili_monitor["calisma"]
 
-    def _konumla(self, g, y):
+    def _konumla(self, g, y, bekle=True):
         """Pencereyi seçili monitörün en üst ortasına yerleştirir."""
         sol, ust, sag, _alt = self._ekran_alani()
         x = sol + (sag - sol - g) // 2
         yy = ust
         self.kok.geometry(geometri_metni(g, y, x, yy))
-        self.kok.update_idletasks()
+        if bekle:
+            self.kok.update_idletasks()
         return x, yy
 
     def ekran_degistir(self):
@@ -830,13 +944,14 @@ class LimitCubugu:
         """Seçilen araçları arka plan iş parçacıklarında yeniler.
 
         Araçlar aynı anda okunur, sonucu hazır olan hemen işlenir.
-        Elle veya otomatik planla çağrılır (5 dk'da bir, pilde 15 dk, hatada artan
+        Elle veya otomatik planla çağrılır (2 dk'da bir, pilde 5 dk, hatada artan
         bekleme; LIMIT_CUBUGU_OTOMATIK=0 kapatır).
         """
         hedef = self.araclar if araclar is None else araclar
         araclar = [a for a in hedef if a not in self.yenileniyor]
         if not araclar:
             return False
+        self._uyandir()
         self.yenileniyor.update(araclar)
         for a in araclar:
             self.otomatik.basladi(a)
@@ -854,7 +969,7 @@ class LimitCubugu:
 
         for a in araclar:
             threading.Thread(target=tek, args=(a,), daemon=True).start()
-        self._yeniden_ciz()
+        self._yeniden_ciz(arka=True)
         return True
 
     def _yenileme_sonuclarini_al(self):
@@ -879,13 +994,49 @@ class LimitCubugu:
         try:
             if not self.otomatik_acik:
                 return
-            if time.time() - self._otomatik_baslangic < 60:
+            if time.time() - self._otomatik_baslangic < OTOMATIK_BASLANGIC_SN:
                 return
-            if self.yenileniyor:
-                return
-            vade = self.otomatik.vadesi_gelenler(list(self.araclar))
+            # Süren (belki takılan) bir araç ötekileri bekletmez; saniyede en çok bir yeni araç.
+            bosta = [a for a in self.araclar if a not in self.yenileniyor]
+            vade = self.otomatik.vadesi_gelenler(bosta, resetler=self._resetler())
+            vade = [a for a in vade if a not in self.yenileniyor]
             if vade:
                 self.yenile([vade[0]])
+        except Exception:
+            pass
+
+    def _resetler(self):
+        """Araç -> pencerelerin reset anları (epoch); otomatik plan için."""
+        sonuc = {}
+        for a in self.araclar:
+            bolum = self.durum.get(a)
+            if not isinstance(bolum, dict):
+                continue
+            anlar = [ortak.zaman_cevir(bolum[p].get("resets_at"))
+                     for p in ortak.PENCERELER if isinstance(bolum.get(p), dict)]
+            sonuc[a] = [t for t in anlar if t is not None]
+        return sonuc
+
+    def _fare_izle(self, ustunde):
+        """Fare çubuğa yeni geldiyse okumayı başlatır; Yenile'ye basılana kadar sayılar hazır olsun."""
+        geldi = ustunde and not self._fare_ustunde
+        self._fare_ustunde = ustunde
+        if geldi:
+            self._eskiyenleri_yenile()
+
+    def _eskiyenleri_yenile(self):
+        """Fare gelince veya panel açılınca son denemesi eskiyen araçları hemen yeniler."""
+        if not self.otomatik_acik:
+            return
+        try:
+            simdi = time.time()
+            eski = []
+            for a in self.araclar:
+                son = self.otomatik.son_deneme(a)
+                if son is None or simdi - son > FARE_TAZELIK_SN:
+                    eski.append(a)
+            if eski:
+                self.yenile(eski)
         except Exception:
             pass
 
@@ -932,6 +1083,8 @@ class LimitCubugu:
         yeni = self._durum_anlik_al(simdi)
         yenilenenler = []
         for a in self.araclar:
+            if ortak.bayat_mi(self.durum.get(a), simdi):
+                continue
             for p in ortak.PENCERELER:
                 eski = self._onceki_durum.get((a, p))
                 kalan, reset, yenilendi = yeni[(a, p)]
@@ -950,6 +1103,8 @@ class LimitCubugu:
         if not az_kontrol_araclar:
             return
         for a in az_kontrol_araclar:
+            if ortak.bayat_mi(self.durum.get(a), simdi):
+                continue
             dusuk = None
             for p in ortak.PENCERELER:
                 kalan, reset, yenilendi = yeni.get((a, p), (None, None, False))
@@ -1050,6 +1205,8 @@ class LimitCubugu:
     def _en_kotu(self, simdi):
         degerler = []
         for a in self.araclar:
+            if ortak.bayat_mi(self.durum.get(a), simdi):
+                continue
             bes, hft, _, _ = self._arac_ozeti(a, simdi)
             degerler += [v for v in (bes[0], hft[0]) if v is not None]
         return min(degerler) if degerler else None
@@ -1059,15 +1216,18 @@ class LimitCubugu:
         try:
             self._yokla_adim()
         finally:
-            self.kok.after(YOKLAMA_MS, self._yokla)
+            self._yoklama_id = self.kok.after(YOKLAMA_MS, self._yokla)
 
     def _yokla_adim(self):
         simdi = time.time()
+        if self.yenileniyor:
+            self._uyandir()
         self._one_ac_kontrol()
         self._kisayol_kontrol()
         if self._bildirim_bitis > 0 and simdi >= self._bildirim_bitis:
             self.bildirim_gizle()
-        degisti = self._yenileme_sonuclarini_al()
+        sonuc_geldi = self._yenileme_sonuclarini_al()
+        degisti = sonuc_geldi
         if simdi - self.son_monitor_kontrol >= MONITOR_KONTROL_SN:
             self.son_monitor_kontrol = simdi
             if self._monitorleri_tazele():
@@ -1079,13 +1239,21 @@ class LimitCubugu:
                     self._konumla(self.centik_g, self.centik_y)
                 degisti = True
         if degisti:
-            self._yeniden_ciz()
+            if sonuc_geldi and self.acik and self._ada_bas is None:
+                self._panel_ciz()
+                if self.kart_arac:
+                    self._iptal("kart")
+                    self._kart_ciz(self.kart_arac, arka=True)
+            else:
+                self._yeniden_ciz(arka=True)
 
         px, py = self.kok.winfo_pointerxy()
         panel = self._alan(self.kok)
 
         if not self.acik:
-            if self._icinde(panel, px, py, pay=int(3 * self.olcek)):
+            ustunde = self._icinde(panel, px, py, pay=int(3 * self.olcek))
+            self._fare_izle(ustunde)
+            if ustunde:
                 if self.uzerinde_bas is None:
                     self.uzerinde_bas = simdi
                 elif simdi - self.uzerinde_bas >= ACILMA_GECIKMESI:
@@ -1100,6 +1268,7 @@ class LimitCubugu:
         kart = self._alan(self.kart)
         panelde = self._icinde(panel, px, py, pay=int(2 * self.olcek))
         kartta = self._icinde(kart, px, py, pay=int(4 * self.olcek))
+        self._fare_izle(panelde or kartta)
 
         if panelde:
             lx, ly = px - panel[0], py - panel[1]
@@ -1113,7 +1282,7 @@ class LimitCubugu:
         if arac != self._hover_arac or dugme != self._hover_dugme:
             self._hover_arac = arac
             self._hover_dugme = dugme
-            self._panel_ciz()
+            self._panel_ciz(arka=True)
 
         if kartta and self.kart_arac:
             k_dugme = self._kart_dugme_altinda(px - kart[0], py - kart[1])
@@ -1122,7 +1291,7 @@ class LimitCubugu:
         if k_dugme != self._kart_hover_dugme:
             self._kart_hover_dugme = k_dugme
             if self.kart_arac:
-                self._kart_ciz(self.kart_arac)
+                self._kart_ciz(self.kart_arac, arka=True)
 
         if panelde or kartta or self._secim_acik:
             self.ayrilma_bas = None
@@ -1154,22 +1323,23 @@ class LimitCubugu:
             self._otomatik_kontrol()
             self._antigravity_izle()
             self._bildirim_kontrol(time.time())
-            self._yeniden_ciz()
+            if self.acik:
+                self._yeniden_ciz(arka=True)
             en_uste_al(self.kok)
             if self.kart_arac and self.kart.winfo_viewable():
                 en_uste_al(self.kart)
             if self._bildirim_bitis > 0 and self.bildirim.winfo_viewable():
                 en_uste_al(self.bildirim)
         finally:
-            self.kok.after(1000, self._saniyelik)
+            self._saniye_id = self.kok.after(1000, self._saniyelik)
 
-    def _yeniden_ciz(self):
+    def _yeniden_ciz(self, arka=False):
         if self._ada_bas is not None:
             return
         if self.acik:
-            self._panel_ciz()
+            self._panel_ciz(arka)
             if self.kart_arac:
-                self._kart_ciz(self.kart_arac)
+                self._kart_ciz(self.kart_arac, arka)
         else:
             self._centik_ciz()
 
@@ -1181,13 +1351,17 @@ class LimitCubugu:
         en_uste_al(self.kok)
 
     def _arac_rengi(self, arac, simdi):
+        if ortak.bayat_mi(self.durum.get(arac), simdi):
+            return GRI
         bes, hft, _, _ = self._arac_ozeti(arac, simdi)
         degerler = [v for v in (bes[0], hft[0]) if v is not None]
         return durum_rengi(min(degerler) if degerler else None)
 
-    def _arac_haftalik_rengi(self, arac, simdi):
+    def _arac_bes_saat_rengi(self, arac, simdi):
         bolum = self.durum.get(arac) if isinstance(self.durum, dict) else None
-        kalan, _reset, _yenilendi = ortak.pencere_durumu(bolum, "haftalik", simdi)
+        if ortak.bayat_mi(bolum, simdi):
+            return GRI
+        kalan, _reset, _yenilendi = ortak.pencere_durumu(bolum, "bes_saat", simdi)
         return durum_rengi(kalan)
 
     def _centik_dongu_acik(self):
@@ -1219,8 +1393,26 @@ class LimitCubugu:
         return adim != self._centik_son_adim
 
     def _centik_arac_ozeti(self, arac, simdi):
-        """Tek araç için çentik bilgisi: veri yoksa None, varsa sözlük."""
+        """Tek araç için çentik bilgisi: veri yoksa None, varsa sözlük.
+
+        Giriş gereken ya da bayat araç kritik sayılmaz, çentiği kilitlemez.
+        """
         bolum = self.durum.get(arac) if isinstance(self.durum, dict) else None
+        sorun = None
+        if giris_gerekli(arac):
+            sorun = ("centik_giris", AMBER, 2)
+        elif veri_var(bolum) and ortak.bayat_mi(bolum, simdi):
+            sorun = ("centik_eski", GRI, 3)
+        if sorun:
+            anahtar, renk, sira = sorun
+            return {
+                "arac": arac,
+                "metin": dil.t(anahtar, ad=arac_bilgi(arac)["kisa_ad"]),
+                "renk": renk,
+                "kritik": False,
+                "oncelik": (sira, 0),
+                "kalan": None,
+            }
         dolmus_sn = None
         en_dusuk = None
         for pencere in ortak.PENCERELER:
@@ -1233,8 +1425,8 @@ class LimitCubugu:
                     dolmus_sn = kalan_sn
             if en_dusuk is None or kalan < en_dusuk:
                 en_dusuk = kalan
-        bes_kalan, _bes_reset, _bes_yenilendi = ortak.pencere_durumu(bolum, "bes_saat", simdi)
-        cizgi_renk = durum_rengi(bes_kalan)
+        hft_kalan, _hft_reset, _hft_yenilendi = ortak.pencere_durumu(bolum, "haftalik", simdi)
+        cizgi_renk = durum_rengi(hft_kalan)
         if dolmus_sn is not None:
             return {
                 "arac": arac,
@@ -1375,7 +1567,8 @@ class LimitCubugu:
 
         return etiket, hedef_renk, aktif_nokta, None, 1.0
 
-    def _centik_ciz(self, simdi=None, saat=None):
+    @dil.durum_dili
+    def _centik_ciz(self, simdi=None, saat=None, nefes_karesi=False):
         if simdi is None:
             simdi = time.time()
         if saat is None:
@@ -1388,19 +1581,36 @@ class LimitCubugu:
         nefes_t = (1.0 + math.sin(saat * math.tau / periyot)) / 2.0
         self._son_nefes = round(nefes_t, 2)
         tarama_faz = ((saat / 1.15) % 1.0) if self.yenileniyor else None
-        noktalar = [self._arac_haftalik_rengi(a, simdi) for a in self.araclar]
-        img = gm.centik_gorseli(
-            self.centik_g,
-            self.centik_y,
-            noktalar,
-            etiket,
-            vurgu_renk=cizgi_rengi,
-            nefes=nefes_t,
-            tarama_faz=tarama_faz,
-            aktif_nokta=aktif_nokta,
-            onceki_metin=onceki_metin,
-            gecis_t=gecis_t,
-        )
+        noktalar = [self._arac_bes_saat_rengi(a, simdi) for a in self.araclar]
+        # 4 saniyelik nefesi 50 adımda örnekle. Simetrik yarım dalgalar aynı kareleri kullanır.
+        anahtar = None
+        img = None
+        if nefes_karesi and not parliyor and onceki_metin is None and tarama_faz is None:
+            adim = abs(round(saat * 12.5 + 12.5) % 50 - 25)
+            nefes_t = (1.0 + math.cos(adim * math.tau / 50)) / 2.0
+            anahtar = (self.centik_g, self.centik_y, tuple(noktalar), etiket, aktif_nokta, cizgi_rengi, adim)
+            img = self._nefes_kareleri.get(anahtar)
+        if img is None:
+            img = gm.centik_gorseli(
+                self.centik_g,
+                self.centik_y,
+                noktalar,
+                etiket,
+                vurgu_renk=cizgi_rengi,
+                nefes=nefes_t,
+                tarama_faz=tarama_faz,
+                aktif_nokta=aktif_nokta,
+                onceki_metin=onceki_metin,
+                gecis_t=gecis_t,
+            )
+            if anahtar is not None:
+                # RGBA karelerine en çok 4 MiB ayır.
+                sinir = min(160, 1024 * 1024 // (self.centik_g * self.centik_y))
+                self._nefes_kareleri[anahtar] = img
+                while len(self._nefes_kareleri) > sinir:
+                    self._nefes_kareleri.popitem(last=False)
+        elif img is self._son_centik_img:
+            return
         self._son_centik_img = img
         self._tuvale_gorsel_koy(self.tuval, "_panel_foto", "_panel_img_id", img)
 
@@ -1412,6 +1622,7 @@ class LimitCubugu:
         self.ayrilma_bas = None
         self._ada_baslat(1.0)
         en_uste_al(self.kok)
+        self._eskiyenleri_yenile()
 
     def kapat(self):
         if not self.acik:
@@ -1470,21 +1681,46 @@ class LimitCubugu:
         cy = 32.5 * o
         return tuple((bas_x + self.dugme_adim * i, cy) for i in range(4))
 
-    def _panel_ciz(self):
+    def _panel_uyarisi(self, arac, bes_kalan, guncel, simdi):
+        """Panelde bayat ya da giriş gereken araç için ek alanlar; sorun yoksa boş."""
+        bolum = self.durum.get(arac)
+        bayat = veri_var(bolum) and ortak.bayat_mi(bolum, simdi)
+        if giris_gerekli(arac):
+            return {"bayat": bayat, "etiket": dil.t("panel_giris"), "etiket_renk": AMBER}
+        if not bayat:
+            return {}
+        if bes_kalan is not None:
+            metin = dil.t("diger_grup_yuzde", deger=f"{bes_kalan:.0f}")
+        elif veri_var(bolum, "bes_saat"):
+            metin = dil.t("panel_bilinmiyor")
+        else:
+            return {"bayat": True}
+        if guncel is not None:
+            metin = f"{metin} · {kisa_sure_metni(simdi - guncel)}"
+        return {"bayat": True, "etiket": metin, "etiket_renk": GRI}
+
+    @dil.durum_dili
+    def _panel_ciz(self, arka=False):
         simdi = time.time()
         araclar_durum = {}
         for arac in self.araclar:
-            bes, hft, _, _ = self._arac_ozeti(arac, simdi)
+            bes, hft, _, guncel = self._arac_ozeti(arac, simdi)
             araclar_durum[arac] = {
                 "bes_kalan": bes[0],
                 "hft_kalan": hft[0],
                 "renk": arac_bilgi(arac)["renk"],
             }
+            araclar_durum[arac].update(self._panel_uyarisi(arac, bes[0], guncel, simdi))
 
         tarama_faz = (self._hareket_saati / 1.15) % 1.0
         donus_aci = (self._hareket_saati * 360.0 / 0.9) % 360.0
         mesgul = bool(self.yenileniyor)
-        img, hitboxes = gm.panel_gorseli(
+        anahtar = (self.panel_g, self.panel_y, araclar_durum, tuple(self.araclar), self.kart_arac,
+                   self._hover_arac, self._hover_dugme, self.sabit, len(self.monitorler), dil.etkin_dil())
+        if arka and not mesgul and getattr(self, "_panel_anahtar", None) == anahtar:
+            return
+        self._panel_anahtar = None if mesgul else anahtar
+        self._cizim_iste("panel", arka, gm.panel_gorseli,
             self.panel_g,
             self.panel_y,
             araclar_durum,
@@ -1499,9 +1735,6 @@ class LimitCubugu:
             coklu_monitor=len(self.monitorler) > 1,
             araclar=list(self.araclar),
         )
-        self._panel_hitboxes = hitboxes
-        self._son_panel_img = img
-        self._tuvale_gorsel_koy(self.tuval, "_panel_foto", "_panel_img_id", img)
 
     def _panel_tik(self, e):
         # Erken tıklama koruması: kapalıysa önce aç, detay kartı takılı kalmasın
@@ -1628,7 +1861,13 @@ class LimitCubugu:
         if not self.acik:
             self.ac()
         self.ayrilma_bas = None
+        self._iptal("kart")
+        self._iptal("panel")
+        self._panel_anahtar = None
+        self._kart_anahtar = None
         self.kart_arac = arac
+        # Yeni kare gelene dek eski aracın sayılarını gösterme.
+        self._kart_hazir = False
         self._kart_bas = time.perf_counter()
         self._dolum_baslat()
         o = self.olcek
@@ -1643,18 +1882,18 @@ class LimitCubugu:
         x = max(c_sol + pay, min(x, c_sag - self.kart_g - pay))
         y = max(c_ust + pay, min(y, c_alt - self.kart_y - pay))
         self._kart_hedef = (x, y)
+        self._kart_ciz(arac, arka=True)
         self.kart.attributes("-alpha", 0.0)
         self.kart.geometry(geometri_metni(self.kart_g, self.kart_y, x, y - int(6*o)))
         self.kart_tuval.config(width=self.kart_g, height=self.kart_y)
         self.kart.deiconify()
         self.kart.lift()
-        self.kart.update_idletasks()
         dwm_yuvarlak_kose(self.kart)
         en_uste_al(self.kart)
-        self._kart_ciz(arac)
-        self._panel_ciz()
+        self._panel_ciz(arka=True)
 
     def kart_gizle(self):
+        self._iptal("kart")
         self._kart_bas = None
         self._dolum_bas = None
         self._kart_hover_dugme = None
@@ -1671,7 +1910,8 @@ class LimitCubugu:
                 return kimlik
         return None
 
-    def _kart_ciz(self, arac):
+    @dil.durum_dili
+    def _kart_ciz(self, arac, arka=False):
         simdi = time.time()
         bilgi = arac_bilgi(arac)
         bes, hft, kaynak, guncel = self._arac_ozeti(arac, simdi)
@@ -1687,6 +1927,9 @@ class LimitCubugu:
             kaynak_etiketi = (dil.t("kaynak_eski_elle"), AMBER)
         else:
             kaynak_etiketi = (dil.t("veri_yok"), GRI)
+        bayat = veri_var(bolum) and ortak.bayat_mi(bolum, simdi)
+        if bayat and kaynak_etiketi[1] == YESIL:
+            kaynak_etiketi = (kaynak_etiketi[0], AMBER)
         if bilgi.get("durum") == "deneysel":
             kaynak_etiketi = (f"{kaynak_etiketi[0]} · {dil.t('deneysel')}", kaynak_etiketi[1])
 
@@ -1723,14 +1966,31 @@ class LimitCubugu:
         tarama_faz = (self._hareket_saati / 1.15) % 1.0
         donus_aci = (self._hareket_saati * 360.0 / 0.9) % 360.0
 
-        img, hitboxes = gm.kart_gorseli(
+        if arac == "claude" and giris_gerekli(arac):
+            notu, nrenk = dil.t("claude_giris_gerekli"), AMBER
+
+        def pencere(ad, durum):
+            # Daha önce okunmuş ama artık bilinmeyen pencere: "veri yok" yerine açıkça söyle.
+            if durum[0] is None and veri_var(bolum, ad):
+                return {"kalan": None, "deger_metni": dil.t("kalan_bilinmiyor"),
+                        "alt_metin": dil.t("reset_gecti_okunamadi")}
+            return durum
+
+        bes_veri, hft_veri = pencere("bes_saat", bes), pencere("haftalik", hft)
+        anahtar = (arac, bilgi, kaynak_etiketi, bes_baslik, hft_baslik, dil.etkin_dil(),
+                   gm._pencere_durumu_coz(bes_veri, False), gm._pencere_durumu_coz(hft_veri, True),
+                   once_metni(guncel, simdi), notu, nrenk, self._kart_hover_dugme, self._dolum)
+        if arka and arac not in self.yenileniyor and getattr(self, "_kart_anahtar", None) == anahtar:
+            return
+        self._kart_anahtar = None if arac in self.yenileniyor else anahtar
+        self._cizim_iste("kart", arka, gm.kart_gorseli,
             self.kart_g,
             self.kart_y,
             bilgi["ad"],
             bilgi["renk"],
             kaynak_etiketi,
-            bes,
-            hft,
+            bes_veri,
+            hft_veri,
             bes_anim_oran=bes_anim,
             hft_anim_oran=hft_anim,
             son_guncelleme=once_metni(guncel, simdi),
@@ -1743,10 +2003,6 @@ class LimitCubugu:
             bes_baslik=bes_baslik,
             hft_baslik=hft_baslik,
         )
-        self._kart_hitboxes = hitboxes
-        self._yenile_alan = hitboxes.get("yenile")
-        self._son_kart_img = img
-        self._tuvale_gorsel_koy(self.kart_tuval, "_kart_foto", "_kart_img_id", img)
 
     def _kart_tik(self, e):
         if not self.kart_arac:
@@ -1817,9 +2073,11 @@ def main():
                 kok.iconbitmap(ikon)
         except Exception:
             pass
+        yenileyici.hazir_ac()
         LimitCubugu(kok)
         kok.mainloop()
     finally:
+        yenileyici.hazir_kapat()
         tek_ornek_temizle()
 
 

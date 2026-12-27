@@ -1,8 +1,9 @@
 """Limit Çubuğu - Antigravity bağlayıcısı.
 
 Antigravity'nin 5 saatlik ve haftalık kota bilgilerini aracın bu bilgisayarda
-açtığı yerel kapı (`hub_*.json` + `RetrieveUserQuotaSummary`) üzerinden, mevcut
-`yenileyici` modülünü çağırarak okur. Giriş bilgisine dokunulmaz.
+açtığı yerel kapı (`hub_*.json` + `RetrieveUserQuotaSummary`), olmazsa `agy usage
+--json` komutu üzerinden, mevcut `yenileyici` modülünü çağırarak okur. Giriş
+bilgisine dokunulmaz.
 """
 import os
 import sys
@@ -25,13 +26,16 @@ class AntigravityBaglayici(Baglayici):
     sira = 30
     okuma_yolu = (
         "Antigravity'nin bu bilgisayarda açtığı yerel kapı "
-        "(hub_*.json + RetrieveUserQuotaSummary); belgesiz, güncellemeyle bozulabilir"
+        "(hub_*.json + RetrieveUserQuotaSummary), olmazsa agy usage --json; "
+        "belgesiz, güncellemeyle bozulabilir"
     )
     okuma_yolu_anahtari = "yol_antigravity"
 
     def bul(self):
         try:
             if bool(yenileyici.antigravity_hub_dosyalari()):
+                return True
+            if yenileyici.agy_komutu():
                 return True
         except Exception:
             pass

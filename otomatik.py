@@ -31,8 +31,8 @@ def pilde_mi():
 class OtomatikPlan:
     """Hangi aracin ne zaman yenilenecegini hesaplar; thread guvenlidir."""
 
-    def __init__(self, aralik_sn=300, pil_aralik_sn=900,
-                 geri_cekilme_sn=(300, 600, 1200, 1800), zaman=None, pilde_mi=None):
+    def __init__(self, aralik_sn=120, pil_aralik_sn=300,
+                 geri_cekilme_sn=(120, 300, 600), zaman=None, pilde_mi=None):
         self._aralik = aralik_sn
         self._pil_aralik = pil_aralik_sn
         self._geri = tuple(geri_cekilme_sn)
@@ -42,6 +42,8 @@ class OtomatikPlan:
         self._son = {}
         self._hata = {}
         self._suren = set()
+        self._baslama = {}  # suren denemenin baslama ani
+        self._deneme_bas = {}  # biten son denemenin baslama ani
 
     def _simdi(self, simdi):
         return self._zaman() if simdi is None else simdi
@@ -53,8 +55,17 @@ class OtomatikPlan:
             temel = max(temel, self._geri[min(hata - 1, len(self._geri) - 1)])
         return temel
 
-    def vadesi_gelenler(self, araclar, simdi=None):
-        """Vadesi gelen araclari girdi sirasiyla dondurur."""
+    def _reset_gecti(self, arac, resetler, t):
+        """Reset saati en az 5 sn once gecmis ve o andan beri deneme baslamamissa True."""
+        son = self._deneme_bas.get(arac)
+        return any(r is not None and t - r >= 5 and (son is None or son < r)
+                   for r in (resetler or {}).get(arac, ()))
+
+    def vadesi_gelenler(self, araclar, simdi=None, resetler=None):
+        """Vadesi gelen araclari girdi sirasiyla dondurur.
+
+        resetler: arac -> reset epoch listesi (istege bagli).
+        """
         t = self._simdi(simdi)
         try:
             pilde = bool(self._pilde())
@@ -66,14 +77,17 @@ class OtomatikPlan:
                 if arac in self._suren:
                     continue
                 son = self._son.get(arac)
-                if son is None or t - son >= self._aralik_hesapla(arac, pilde):
+                if (son is None or t - son >= self._aralik_hesapla(arac, pilde)
+                        or self._reset_gecti(arac, resetler, t)):
                     sonuc.append(arac)
             return sonuc
 
     def basladi(self, arac, simdi=None):
         """Yenileme basladi; bitene kadar arac tekrar vadeli sayilmaz."""
+        t = self._simdi(simdi)
         with self._kilit:
             self._suren.add(arac)
+            self._baslama[arac] = t
 
     def sonuc_bildir(self, arac, basarili, simdi=None):
         """Yenileme sonucunu kaydeder; hata sayacini gunceller."""
@@ -82,6 +96,7 @@ class OtomatikPlan:
             self._suren.discard(arac)
             self._hata[arac] = 0 if basarili else self._hata.get(arac, 0) + 1
             self._son[arac] = t
+            self._deneme_bas[arac] = self._baslama.pop(arac, t)
 
     def hata_sayisi(self, arac):
         """Ardisik hata sayisi."""

@@ -521,6 +521,39 @@ class TestGorselMotor(unittest.TestCase):
         self.assertLess(toast_ms, 20.0)
 
 
+class TestPanelBayat(unittest.TestCase):
+    ARACLAR = {
+        "claude": {"bes_kalan": 41.0, "hft_kalan": 64.0},
+        "codex": {"bes_kalan": 41.0, "hft_kalan": 64.0},
+        "antigravity": {"bes_kalan": None, "hft_kalan": None},
+    }
+
+    def _ciz(self, ek):
+        veri = {a: dict(v, **ek.get(a, {})) for a, v in self.ARACLAR.items()}
+        return gm.panel_gorseli(430, 86, veri)[0]
+
+    def test_alan_verilmezse_cikti_ayni(self):
+        bos = self._ciz({})
+        yanlis = self._ciz({a: {"bayat": False, "etiket": None, "etiket_renk": None} for a in self.ARACLAR})
+        self.assertEqual(bos.tobytes(), yanlis.tobytes())
+
+    def test_bayat_ve_etiket_cikti_degistirir(self):
+        bos = self._ciz({})
+        for ek in ({"bayat": True}, {"etiket": "Giriş", "etiket_renk": gm.AMBER}):
+            fark = ImageChops.difference(bos.convert("RGB"), self._ciz({"claude": ek}).convert("RGB"))
+            self.assertIsNotNone(fark.getbbox(), ek)
+
+    def test_uzun_etiket_komsuya_tasmaz(self):
+        for metin in ("%100 · 23sa", "Sign in · çok uzun bir etiket metni"):
+            fark = ImageChops.difference(
+                self._ciz({}).convert("RGB"),
+                self._ciz({"claude": {"etiket": metin}}).convert("RGB"),
+            ).getbbox()
+            kutu = gm.panel_gorseli(430, 86, self.ARACLAR)[1]["claude"]
+            self.assertGreaterEqual(fark[0], kutu[0] - 1)
+            self.assertLessEqual(fark[2], kutu[2] + 1)
+
+
 def onizlemeleri_uret():
     os.makedirs(CIKTI_DIZIN, exist_ok=True)
     simdi = time.time()

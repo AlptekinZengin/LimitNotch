@@ -29,6 +29,14 @@ GERCEK_METIN = (
 )
 
 
+GIRIS_METNI = (
+    "Failed to authenticate: this login reached its time limit and cannot be renewed. Run "
+    "`claude auth login` to sign in again, or use `claude setup-token` and set "
+    "CLAUDE_CODE_OAUTH_TOKEN for unattended jobs"
+)
+MALIYET_METNI = "Total cost: $0.0000\nEstimated cost: $0.00\n"
+
+
 def ist(*a):
     return datetime(*a, tzinfo=IST).timestamp()
 
@@ -112,6 +120,79 @@ class TestClaudeSorgula(unittest.TestCase):
         with mock.patch.object(y, "claude_komutu", return_value=None):
             with self.assertRaises(y.ClaudeHatasi):
                 y.claude_sorgula()
+
+
+def _cevap(veri, kod=0):
+    return subprocess.CompletedProcess([], kod, json.dumps(veri, indent=None).encode("utf-8"), b"")
+
+
+class TestClaudeGiris(unittest.TestCase):
+    def test_gercek_giris_hatasi_cikis_kodu_1(self):
+        s = _cevap({"is_error": True, "result": GIRIS_METNI}, kod=1)
+        with mock.patch.object(y.subprocess, "run", return_value=s) as r:
+            with self.assertRaises(y.ClaudeGirisHatasi):
+                y.claude_sorgula(komut="claude.exe")
+        self.assertEqual(r.call_count, 1)
+
+    def test_baska_hata_giris_sayilmaz(self):
+        s = _cevap({"is_error": True, "result": "API Error: 500 overloaded"}, kod=1)
+        with mock.patch.object(y.subprocess, "run", return_value=s):
+            with self.assertRaises(y.ClaudeHatasi) as c:
+                y.claude_sorgula(komut="claude.exe")
+        self.assertNotIsInstance(c.exception, y.ClaudeGirisHatasi)
+
+    def test_auth_status_girissiz(self):
+        durum = subprocess.CompletedProcess([], 1, b'{\n  "loggedIn": false\n}\n', b"")
+        with mock.patch.object(y.subprocess, "run",
+                               side_effect=[_cevap({"result": MALIYET_METNI}), durum]) as r:
+            with self.assertRaises(y.ClaudeGirisHatasi):
+                y.claude_sorgula(komut="claude.exe")
+        arg, kw = r.call_args_list[1]
+        self.assertEqual(arg[0], ["claude.exe", "auth", "status"])
+        self.assertLessEqual(kw["timeout"], y.CLAUDE_ZAMAN_ASIMI)
+        self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+
+    def test_auth_status_girisli_ya_da_bozuk_ise_metin_doner(self):
+        for durum in (_cevap({"loggedIn": True}), subprocess.TimeoutExpired("c", 1),
+                      subprocess.CompletedProcess([], 1, b"bozuk", b"")):
+            with mock.patch.object(y.subprocess, "run",
+                                   side_effect=[_cevap({"result": MALIYET_METNI}), durum]):
+                self.assertEqual(y.claude_sorgula(komut="claude.exe"), MALIYET_METNI)
+
+    def test_oturum_ortami_temizlenir(self):
+        ortam = {"CLAUDECODE": "1", "CLAUDE_CODE_SESSION_ID": "a", "CLAUDE_AGENT_SDK_VERSION": "b",
+                 "ANTHROPIC_BASE_URL": "c", "CLAUDE_CONFIG_DIR": "d", "PATH": "p"}
+        with mock.patch.dict(os.environ, ortam, clear=True), \
+                mock.patch.object(y.subprocess, "run",
+                                  return_value=_cevap({"result": GERCEK_METIN})) as r:
+            y.claude_sorgula(komut="claude.exe")
+        self.assertEqual(r.call_args[1]["env"], {"CLAUDE_CONFIG_DIR": "d", "PATH": "p"})
+
+    def test_claudecode_yoksa_ortama_dokunulmaz(self):
+        with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": "c"}, clear=True):
+            self.assertIsNone(y.claude_ortami())
+
+    def test_yenile_giris_mesaji_tur_ve_veri_korunur(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            yol = os.path.join(tmp, "durum.json")
+            ortak.guncelle("claude", {"bes_saat": {"kalan": 78, "resets_at": 111.0}}, yol)
+            onceki = ortak.oku(yol)
+
+            def girissiz():
+                raise y.ClaudeGirisHatasi("x")
+
+            def baska():
+                raise y.ClaudeHatasi("x")
+
+            self.assertEqual(y.yenile_claude(yol, sorgu=girissiz),
+                             (False, y.dil.t("claude_giris_gerekli")))
+            self.assertEqual(y.son_hata_turu("claude"), "giris")
+            self.assertEqual(ortak.oku(yol), onceki)
+            y.yenile_claude(yol, sorgu=baska)
+            self.assertEqual(y.son_hata_turu("claude"), "diger")
+            y.yenile_claude(yol, sorgu=lambda: GERCEK_METIN)
+            self.assertIsNone(y.son_hata_turu("claude"))
+        self.assertIsNone(y.son_hata_turu("hic_denenmedi"))
 
 
 class TestYenileClaude(unittest.TestCase):

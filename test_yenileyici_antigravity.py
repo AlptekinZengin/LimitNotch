@@ -1,10 +1,14 @@
 """yenileyici.py antigravity birim testleri (sahte JSON/hub dosyaları; ağ ve gerçek ev dizini yok)."""
+import io
 import json
 import os
+import socket
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 os.environ["LIMITNOTCH_DIL"] = "tr"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -139,6 +143,177 @@ class TestYenile(unittest.TestCase):
     def test_beklenmeyen_hata_false(self):
         ok, _ = y.yenile_antigravity(self.yol, sorgu=lambda: 1 / 0)
         self.assertFalse(ok)
+
+
+AGY_CIKTI = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+    {"name": "Gemini Models", "buckets": [
+        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.93,
+         "reset_time": "2027-01-03T06:31:55Z"},
+        {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.89,
+         "reset_time": "2026-12-27T21:53:58Z"}]},
+    {"name": "Claude and GPT models", "buckets": [
+        {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+        {"id": "3p-5h", "window": "5h", "remaining_fraction": 1}]}]}}}
+
+
+class TestAgy(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.yol = os.path.join(self.tmp.name, "durum.json")
+        ortak.guncelle("antigravity", {"bes_saat": {"kalan": 55.0, "resets_at": 5}}, self.yol)
+
+    def _surec(self, stdout):
+        return mock.Mock(stdout=io.BytesIO(stdout), wait=mock.Mock(return_value=0))
+
+    def test_cevirme(self):
+        a = y.antigravity_ayristir(y.agy_cevir(AGY_CIKTI))
+        self.assertEqual(a["bes_saat"]["kalan"], 89.0)
+        self.assertEqual(a["haftalik"]["kalan"], 93.0)
+        self.assertEqual(a["haftalik"]["resets_at"], ortak.zaman_cevir("2027-01-03T06:31:55Z"))
+        self.assertEqual(a["diger_gruplar"], {"Claude/GPT": {"bes_saat": 100.0, "haftalik": 100.0}})
+
+    def test_oran_yok_reset_varsa_limit_bitmistir(self):
+        veri = json.loads(json.dumps(AGY_CIKTI))
+        for b in veri["command"]["data"]["groups"][0]["buckets"]:
+            if b["window"] == "5h":
+                del b["remaining_fraction"]
+        a = y.antigravity_ayristir(y.agy_cevir(veri))
+        self.assertEqual((a["bes_saat"]["kalan"], a["bes_saat"]["grup"]), (0.0, "Gemini"))
+
+    def test_sorgula_penceresiz_calistirir(self):
+        s = self._surec(json.dumps(AGY_CIKTI).encode())
+        with mock.patch.object(y.subprocess, "Popen", return_value=s) as r:
+            y.agy_sorgula(komut="agy.exe")
+        arg, kw = r.call_args
+        self.assertEqual(arg[0], ["agy.exe", "usage", "--json"])
+        self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+        self.assertEqual(kw["cwd"], tempfile.gettempdir())
+        if os.name == "nt":
+            self.assertEqual(kw["creationflags"], y.CREATE_NO_WINDOW)
+
+    def test_yok_bozuk_zaman_asimi(self):
+        with mock.patch.object(y, "agy_komutu", return_value=None):
+            with self.assertRaises(y.AntigravityHatasi):
+                y.agy_sorgula()
+        for yan in (self._surec(b""), self._surec(b"bozuk"), self._surec(b'{"status":"ERROR"}'),
+                    self._surec(b'{"status":"SUCCESS"}'), self._surec(b"[]"), OSError()):
+            with mock.patch.object(y.subprocess, "Popen", side_effect=[yan]):
+                with self.assertRaises(y.AntigravityHatasi):
+                    y.agy_sorgula(komut="agy.exe")
+
+    def _gercek_surec(self, kod):
+        """agy yerine küçük bir python süreci başlatır; (yama, başlayan süreçler) döner."""
+        asil, acilan = subprocess.Popen, []
+
+        def ac(arg, **kw):
+            acilan.append(asil([sys.executable, "-c", kod], **kw))
+            return acilan[-1]
+        return mock.patch.object(y.subprocess, "Popen", side_effect=ac), acilan
+
+    def test_json_gelince_surecin_kapanmasi_beklenmez(self):
+        kod = ("import sys,time\nsys.stdout.write(%r + chr(10)); sys.stdout.flush()\ntime.sleep(3)"
+               % json.dumps(AGY_CIKTI))
+        yama, acilan = self._gercek_surec(kod)
+        with yama:
+            veri = y.agy_sorgula(komut="agy.exe")
+        self.assertIsNone(acilan[0].poll())  # cevap alındığında süreç hâlâ açıktı
+        self.assertEqual(veri, y.agy_cevir(AGY_CIKTI))
+        self.assertEqual(acilan[0].wait(timeout=10), 0)  # öldürülmeden kendisi kapandı
+
+    def test_cok_satirli_json_tamamlaninca_okunur(self):
+        yama, acilan = self._gercek_surec("print(%r)" % json.dumps(AGY_CIKTI, indent=2))
+        with yama:
+            self.assertEqual(y.agy_sorgula(komut="agy.exe"), y.agy_cevir(AGY_CIKTI))
+        acilan[0].wait(timeout=10)
+
+    def test_cevap_yoksa_surec_kapatilir(self):
+        yama, acilan = self._gercek_surec("import time; time.sleep(30)")
+        with yama, self.assertRaises(y.AntigravityHatasi):
+            y.agy_sorgula(zaman_asimi=0.3, komut="agy.exe")
+        self.assertIsNotNone(acilan[0].poll())
+
+    def test_kapali_kapi_bekletmez_acik_kapi_okunur(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            kapali = s.getsockname()[1]
+        bas = time.monotonic()
+        with self.assertRaises(OSError):
+            y._antigravity_rpc(kapali, "x", "RetrieveUserQuotaSummary", 4.0)
+        self.assertLess(time.monotonic() - bas, 1.0)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            self.assertTrue(y._kapi_acik_mi(s.getsockname()[1]))
+
+    def test_komut_yolu_localappdata_yedegi(self):
+        aday = os.path.join(self.tmp.name, "agy", "bin", "agy.exe")
+        os.makedirs(os.path.dirname(aday))
+        open(aday, "w").close()
+        with mock.patch.object(y.shutil, "which", return_value=None), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": self.tmp.name}):
+            self.assertEqual(y.agy_komutu(), aday)
+
+    def _sira(self, hub, agy, gizli):
+        """Gerçek süreç başlatmadan hub -> agy -> gizli sırasını kaydeder."""
+        import agy_gizli
+        cagrilar = []
+
+        def sahte(ad, sonuc):
+            def fn(*a, **kw):
+                cagrilar.append(ad)
+                if isinstance(sonuc, Exception):
+                    raise sonuc
+                return sonuc
+            return fn
+        hub_fn = sahte("hub", hub)
+        # _HUB_SORGUSU da aynı sahteye bağlanır: kod "gerçek hub yolu" sansın
+        with mock.patch.object(y, "antigravity_sorgula", hub_fn), \
+                mock.patch.object(y, "_HUB_SORGUSU", hub_fn), \
+                mock.patch.object(y, "agy_sorgula", sahte("agy", agy)), \
+                mock.patch.object(agy_gizli, "gizli_oku", sahte("gizli", gizli)):
+            sonuc = y.yenile_antigravity(self.yol)
+        return cagrilar, sonuc
+
+    def test_hub_basarili_agy_cagrilmaz(self):
+        cagrilar, (ok, mesaj) = self._sira(OZET, y.agy_cevir(AGY_CIKTI), None)
+        self.assertEqual((cagrilar, ok, mesaj), (["hub"], True, y.dil.t("agy_yenilendi")))
+
+    def test_hub_olmazsa_agy(self):
+        kapali = y.AntigravityHatasi(y.dil.t("agy_kapali_hata"))
+        for hata in (kapali, y.AntigravityHatasi("ConnectionRefusedError")):
+            cagrilar, (ok, mesaj) = self._sira(hata, y.agy_cevir(AGY_CIKTI), None)
+            self.assertEqual((cagrilar, ok, mesaj),
+                             (["hub", "agy"], True, y.dil.t("agy_cli_yenilendi")))
+            self.assertIsNone(y.son_hata_turu("antigravity"))
+        b = ortak.oku(self.yol)["antigravity"]
+        self.assertEqual(b["kaynak"], y.dil.t("kaynak_otomatik_cli"))
+        self.assertEqual(b["bes_saat"]["kalan"], 89.0)
+
+    def test_kapali_ve_agy_olmazsa_gizli_veri_korunur(self):
+        onceki = ortak.oku(self.yol)
+        kapali = y.AntigravityHatasi(y.dil.t("agy_kapali_hata"))
+        cagrilar, (ok, mesaj) = self._sira(kapali, y.AntigravityHatasi("x"), None)
+        self.assertEqual((cagrilar, ok, mesaj),
+                         (["hub", "agy", "gizli"], False, y.dil.t("agy_kapali_not")))
+        self.assertEqual(y.son_hata_turu("antigravity"), "diger")
+        self.assertEqual(ortak.oku(self.yol), onceki)
+
+    def test_kapali_degilse_gizli_denenmez(self):
+        onceki = ortak.oku(self.yol)
+        cagrilar, (ok, mesaj) = self._sira(y.AntigravityHatasi("ConnectionRefusedError"),
+                                           y.AntigravityHatasi("x"), None)
+        self.assertEqual((cagrilar, ok), (["hub", "agy"], False))
+        self.assertIn("ConnectionRefusedError", mesaj)
+        self.assertEqual(ortak.oku(self.yol), onceki)
+
+    def test_sorgu_verilmisse_agy_baslatilmaz(self):
+        def kapali():
+            raise y.AntigravityHatasi(y.dil.t("agy_kapali_hata"))
+        with mock.patch.object(y.subprocess, "run") as r:
+            ok, _ = y.yenile_antigravity(self.yol, sorgu=kapali)
+        self.assertFalse(ok)
+        r.assert_not_called()
 
 
 class TestSorgula(unittest.TestCase):

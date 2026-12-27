@@ -63,6 +63,7 @@ _FONT_ADAYLARI = {
 
 
 # ---------------------------------------------------------------- renk & metin yardımcıları
+@lru_cache(maxsize=256)
 def _hex_rgba(renk: str, alpha: int = 255) -> tuple[int, int, int, int]:
     """'#RRGGBB' veya '#RRGGBBAA' dizgisini (r, g, b, a) demetine çevirir."""
     varsayilan = (203, 213, 225, max(0, min(255, int(alpha))))
@@ -178,7 +179,12 @@ def _font_al(px_boyut: int, agirlik: str = "semibold") -> ImageFont.FreeTypeFont
 def _metin_boyut(draw: ImageDraw.ImageDraw, metin: str, font: ImageFont.ImageFont) -> tuple[float, float]:
     if not metin:
         return (0.0, 0.0)
-    bbox = draw.textbbox((0, 0), metin, font=font)
+    return _metin_olc(metin, font)
+
+
+@lru_cache(maxsize=512)
+def _metin_olc(metin, font):
+    bbox = font.getbbox(metin)
     return (float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1]))
 
 
@@ -254,7 +260,7 @@ def _metin_sar(
 
 
 # ---------------------------------------------------------------- arka plan & kabuk önbelleği
-@lru_cache(maxsize=48)
+@lru_cache(maxsize=2)
 def _kabuk_olustur(
     w_s: int,
     h_s: int,
@@ -279,8 +285,7 @@ def _kabuk_olustur(
         else:
             renk = _karistir_rgba(c_orta, c_alt, (t - 0.45) / 0.55)
         pix[0, y] = renk
-    bilinear = Image.Resampling.BILINEAR if hasattr(Image, "Resampling") else Image.BILINEAR
-    degrade = serit.resize((w_s, h_s), bilinear)
+    degrade = serit.resize((w_s, h_s), getattr(Image, "Resampling", Image).NEAREST)
 
     maske = Image.new("L", (w_s, h_s), 0)
     md = ImageDraw.Draw(maske)
@@ -390,6 +395,7 @@ def _halka_ciz(
     kalinlik: float,
     kalan: float | None,
     iz_renk: str = IZ,
+    soluk: bool = False,
 ) -> None:
     """Dairesel ilerleme halkası (yuvarlak uçlu, 3× keskin)."""
     w = max(2, round(kalinlik))
@@ -398,7 +404,7 @@ def _halka_ciz(
     oran = _oran_kirp(kalan)
     if oran is None or oran <= 0.0:
         return
-    renk = _hex_rgba(durum_rengi(oran))
+    renk = _karistir_rgba(ZEMIN_ORTA, GRI, 0.55) if soluk else _hex_rgba(durum_rengi(oran))
     if oran >= 99.6:
         d.ellipse(kutu, outline=renk, width=w)
         return
@@ -649,8 +655,6 @@ def centik_gorseli(
     o = h / 24.0
     yaricap_s = round(min(11.0 * o, h * 0.46) * S)
 
-    img = _kabuk_olustur(w_s, h_s, yaricap_s, True, KENAR, max(2, round(1.0 * o * S))).copy()
-    d = ImageDraw.Draw(img)
 
     # Alt nefes alan parlak vurgu çizgisi + yumuşak opak aura
     try:
@@ -664,8 +668,17 @@ def centik_gorseli(
     aura_renk = _karistir_rgba(ZEMIN_ALT, vurgu_renk, 0.20 + 0.22 * nefes_t)
     cx1, cx2 = 15.0 * o * S, w_s - 15.0 * o * S
     cy_bar = h_s - 2.3 * o * S
-    _cizgi_yuvarlak(d, cx1, cy_bar, cx2, cy_bar, aura_renk, max(4.0, 4.4 * o * S))
-    _cizgi_yuvarlak(d, cx1, cy_bar, cx2, cy_bar, cizgi_renk, max(2.0, 2.0 * o * S))
+    sabit = onceki_metin is None and tarama_faz is None and h >= 24
+    if sabit:
+        anahtar = (w, h, tuple(noktalar or ()), metin, aktif_nokta)
+        kayit = getattr(centik_gorseli, "_son", None)
+        if kayit and kayit[0] == anahtar:
+            return kayit[1].kare(aura_renk, cizgi_renk)[0]
+
+    img = _kabuk_olustur(w_s, h_s, yaricap_s, True, KENAR, max(2, round(1.0 * o * S))).copy()
+    d = ImageDraw.Draw(img)
+    if not sabit:
+        _nefes_ciz(d, cx1, cx2, cy_bar, o, aura_renk, cizgi_renk)
 
     if tarama_faz is not None:
         _tarama_seridi_ciz(d, w_s, tarama_faz, o)
@@ -825,7 +838,18 @@ def centik_gorseli(
                 alpha_yeni,
             )
 
+    if sabit:
+        alan = ("nefes", 0, h_s-5*o*S, w_s, 5*o*S, (cx1, cx2, cy_bar, o))
+        katman = _Katman(img, {}, [alan])
+        centik_gorseli._son = anahtar, katman
+        return katman.kare(aura_renk, cizgi_renk)[0]
     return _kucult(img, w, h)
+
+
+def _nefes_ciz(d, cx1, cx2, cy_bar, o, aura_renk, cizgi_renk):
+    _cizgi_yuvarlak(d, cx1, cy_bar, cx2, cy_bar, aura_renk, max(4.0, 4.4 * o * S))
+    _cizgi_yuvarlak(d, cx1, cy_bar, cx2, cy_bar, cizgi_renk, max(2.0, 2.0 * o * S))
+
 
 
 # ================================================================ 2. GEÇİŞ KABUĞU
@@ -836,11 +860,23 @@ def gecis_gorseli(w: int, h: int, vurgu_renk: str = VURGU) -> Image.Image:
     w_s, h_s = w * S, h * S
     o = max(0.8, min(w / 168.0, h / 24.0))
     yaricap_s = round(min(18.0 * o, h * 0.45) * S)
+    # Düz orta sütunlar aynı. İki kenarı Lanczos payıyla birlikte küçült.
+    kenar = max(24, math.ceil(yaricap_s / S) + 5)
+    dar = min(w, 2 * kenar + 2)
+    w_s = dar * S
     img = _kabuk_olustur(w_s, h_s, yaricap_s, True, KENAR, max(2, round(1.1 * S))).copy()
     d = ImageDraw.Draw(img)
-    pad = min(w_s * 0.12, 18.0 * S)
+    pad = min(w * S * 0.12, 18.0 * S)
     _cizgi_yuvarlak(d, pad, h_s - 2.2 * S, w_s - pad, h_s - 2.2 * S, _hex_rgba(vurgu_renk), max(2.0, 2.0 * S))
-    return _kucult(img, w, h)
+    kucuk = _kucult(img, dar, h)
+    if dar == w:
+        return kucuk
+    sonuc = Image.new("RGBA", (w, h))
+    sonuc.paste(kucuk.crop((0, 0, kenar, h)))
+    orta = kucuk.crop((kenar, 0, kenar+1, h))
+    sonuc.paste(orta.resize((w-2*kenar, h), getattr(Image, "Resampling", Image).NEAREST), (kenar, 0))
+    sonuc.paste(kucuk.crop((dar-kenar, 0, dar, h)), (w-kenar, 0))
+    return sonuc
 
 
 # ================================================================ 3. AÇIK PANEL
@@ -881,6 +917,59 @@ def _arac_durumu_coz(araclar_durum: Any, arac: str) -> tuple[float | None, float
     return (bes, hft, renk)
 
 
+class _Katman:
+    """Sabit görüntü ve hareketli alanların 3× arka planları."""
+
+    def __init__(self, img, kutular, alanlar):
+        w, h = img.width // S, img.height // S
+        self.taban = _kucult(img, w, h)
+        self.kutular = kutular
+        self.parcalar = []
+        self._dolgular = {}
+        for tur, x, y, g, yuk, veri in alanlar:
+            # Lanczos komşuluğu için içeride ve dışarıda üçer piksel bırak.
+            sol = max(0, math.floor(x / S) - 6)
+            ust = max(0, math.floor(y / S) - 6)
+            # Yarım koordinatlarda çift sayıya yuvarlama değişmesin.
+            sol -= sol % 2
+            ust -= ust % 2
+            sag = min(w, math.ceil((x + g) / S) + 6)
+            alt = min(h, math.ceil((y + yuk) / S) + 6)
+            parca = img.crop((sol*S, ust*S, sag*S, alt*S))
+            ic = (3 if sol else 0, 3 if ust else 0,
+                  sag-sol-(3 if sag < w else 0), alt-ust-(3 if alt < h else 0))
+            self.parcalar.append((tur, sol, ust, parca, ic, veri))
+
+    def kare(self, faz, aci, oranlar=()):
+        sonuc = self.taban.copy()
+        for tur, sol, ust, zemin, ic, veri in self.parcalar:
+            # Tarama sürerken aynı iki çubuğu tekrar küçültme.
+            if isinstance(tur, int):
+                onceki = self._dolgular.get(tur)
+                if onceki and onceki[0] == oranlar[tur]:
+                    sonuc.paste(onceki[1], (sol+ic[0], ust+ic[1]))
+                    continue
+            parca = zemin.copy()
+            d = ImageDraw.Draw(parca)
+            if tur == "nefes":
+                x1, x2, y, o = veri
+                _nefes_ciz(d, x1, x2, y-ust*S, o, faz, aci)
+            elif tur == "tarama":
+                _tarama_seridi_ciz(d, parca.width, faz, veri)
+            elif tur == "ikon":
+                x, y, r, renk = veri
+                _yenile_ikonu_ciz(d, x-sol*S, y-ust*S, r, renk, aci_deg=float(aci))
+            else:
+                x, y, g, r, renk, kalan = veri
+                _dolgu_ciz(d, x-sol*S, y-ust*S, g, r, renk, kalan, oranlar[tur])
+            kucuk = _kucult(parca, parca.width // S, parca.height // S)
+            kesit = kucuk.crop(ic)
+            if isinstance(tur, int):
+                self._dolgular[tur] = (oranlar[tur], kesit)
+            sonuc.paste(kesit, (sol+ic[0], ust+ic[1]))
+        return sonuc, self.kutular.copy()
+
+
 def panel_gorseli(
     w: int,
     h: int,
@@ -896,7 +985,11 @@ def panel_gorseli(
     coklu_monitor: bool = False,
     araclar: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[Image.Image, dict[str, tuple[int, int, int, int]]]:
-    """Açık yatay kontrol panelini ve tüm etkileşim kutularını (hitboxes) üretir."""
+    """Açık yatay kontrol panelini ve tüm etkileşim kutularını (hitboxes) üretir.
+
+    Araç sözlüğünde isteğe bağlı: "bayat" (halkalar ve yüzde soluk), "etiket" (yüzde yerine
+    yazılacak metin), "etiket_renk".
+    """
     sira = tuple(araclar) if araclar else ARAC_SIRA
     n = len(sira)
     w = max(240, int(round(w)))
@@ -905,6 +998,12 @@ def panel_gorseli(
     o = h / 86.0
     yaricap_s = round(20.0 * o * S)
 
+    anahtar = (w, h, repr(araclar_durum), secili_arac, hover_arac, hover_dugme,
+               sabit, bool(yenileniyor), durum_metni, coklu_monitor, sira, dil.etkin_dil())
+    kayit = getattr(panel_gorseli, "_son", None)
+    if kayit and kayit[0] == anahtar:
+        return kayit[1].kare(tarama_faz, donus_aci)
+    alanlar = []
     img = _kabuk_olustur(w_s, h_s, yaricap_s, True, KENAR, max(2, round(1.1 * o * S))).copy()
     d = ImageDraw.Draw(img)
 
@@ -921,7 +1020,7 @@ def panel_gorseli(
 
     mesgul = bool(yenileniyor)
     if mesgul:
-        _tarama_seridi_ciz(d, w_s, tarama_faz, o)
+        alanlar.append(("tarama", 0, 0, w_s, 5*o*S, o))
 
     # Orantılı yatay yerleşim (limit_cubugu.pyw ölçüleriyle uyumlu)
     baz_sol, baz_simge, baz_ayrac, baz_dugme, baz_sag = 12.0, 76.0, 12.0, 42.0, 10.0
@@ -947,6 +1046,9 @@ def panel_gorseli(
         bes_kalan, hft_kalan, marka_renk = _arac_durumu_coz(araclar_durum, arac)
         secili = arac == secili_arac
         hover = arac == hover_arac
+        ek = araclar_durum.get(arac) if isinstance(araclar_durum, dict) else None
+        ek = ek if isinstance(ek, dict) else {}
+        bayat = bool(ek.get("bayat"))
 
         kutu_s = ((sol + 3.0 * o) * S, 5.0 * o * S, (sag - 3.0 * o) * S, (h - 7.5 * o) * S)
         r_kutu = round(14.0 * o * S)
@@ -976,13 +1078,23 @@ def panel_gorseli(
                 width=max(2, round(1.0 * o * S)),
             )
 
-        _halka_ciz(d, cx * S, cy_simge * S, 21.5 * o * S, 3.2 * o * S, bes_kalan, iz_renk=IZ)
-        _halka_ciz(d, cx * S, cy_simge * S, 15.6 * o * S, 2.3 * o * S, hft_kalan, iz_renk="#162138")
+        _halka_ciz(d, cx * S, cy_simge * S, 21.5 * o * S, 3.2 * o * S, bes_kalan, iz_renk=IZ, soluk=bayat)
+        _halka_ciz(d, cx * S, cy_simge * S, 15.6 * o * S, 2.3 * o * S, hft_kalan, iz_renk="#162138", soluk=bayat)
         _marka_simgesi_ciz(d, arac, cx * S, cy_simge * S, 9.4 * o * S, marka_renk=marka_renk)
 
         metin = "—" if bes_kalan is None else (f"{bes_kalan:.0f}%" if dil.etkin_dil() == "en" else f"%{bes_kalan:.0f}")
         metin_renk = _hex_rgba(durum_rengi(bes_kalan) if bes_kalan is not None else IKINCIL)
-        d.text((cx * S, (cy_simge + 33.5 * o) * S), metin, fill=metin_renk, font=yuzde_font, anchor="mm")
+        if bayat:
+            metin_renk = _hex_rgba(GRI)
+        yazi_font = yuzde_font
+        if ek.get("etiket"):
+            # Uzun etiket komşu araca taşmasın: kutuya sığana kadar küçült, gerekirse kırp.
+            metin = str(ek["etiket"])
+            metin_renk = _hex_rgba(ek.get("etiket_renk") or GRI)
+            max_g = (simge_adim - 6.0 * o) * S
+            yazi_font = _metin_sigdir_font(d, metin, max_g, round(12.0 * o * S), round(8.0 * o * S), "bold")
+            metin = _metin_kirp(d, metin, yazi_font, max_g)
+        d.text((cx * S, (cy_simge + 33.5 * o) * S), metin, fill=metin_renk, font=yazi_font, anchor="mm")
 
     # Dikey ayraç
     ax = (panel_sol + simge_adim * n + ayrac_g / 2.0) * S
@@ -1041,7 +1153,11 @@ def panel_gorseli(
 
         ir = 5.6 * o * S
         if kimlik == "yenile":
-            _yenile_ikonu_ciz(d, bx_s, by_s, ir, ikon_renk, aci_deg=float(donus_aci) if mesgul else 0.0)
+            if mesgul:
+                alanlar.append(("ikon", bx_s-2*ir, by_s-2*ir, 4*ir, 4*ir,
+                                (bx_s, by_s, ir, ikon_renk)))
+            else:
+                _yenile_ikonu_ciz(d, bx_s, by_s, ir, ikon_renk)
         elif kimlik == "sabit":
             _igne_ikonu_ciz(d, bx_s, by_s, ir, ikon_renk)
         elif kimlik == "ekran":
@@ -1070,7 +1186,9 @@ def panel_gorseli(
         goster_durum = _metin_kirp(d, goster_durum, dfont, max_dg)
         d.text(((sx1 + sx2) / 2.0, (sy1 + sy2) / 2.0), goster_durum, fill=_hex_rgba(VURGU), font=dfont, anchor="mm")
 
-    return _kucult(img, w, h), hitboxes
+    katman = _Katman(img, hitboxes, alanlar)
+    panel_gorseli._son = anahtar, katman
+    return katman.kare(tarama_faz, donus_aci)
 
 
 # ================================================================ 4. DETAY KARTI
@@ -1144,12 +1262,12 @@ def _kart_pencere_blogu_ciz(
     g_s: float,
     h_s: float,
     baslik: str,
-    durum: Any,
-    anim_oran: float | None,
+    cozum: tuple,
+    alanlar: list,
     haftalik: bool,
     o: float,
 ) -> None:
-    kalan, deger_metni, alt_metin, _ = _pencere_durumu_coz(durum, haftalik)
+    kalan, deger_metni, alt_metin, _ = cozum
     renk = durum_rengi(kalan)
 
     d.rounded_rectangle(
@@ -1195,6 +1313,16 @@ def _kart_pencere_blogu_ciz(
         width=max(1, round(0.8 * o * S)),
     )
 
+    alanlar.append((int(haftalik), ic_sol, bar_y-bar_r, ic_g, 2*bar_r,
+                    (ic_sol, bar_y, ic_g, bar_r, renk, kalan)))
+
+    alt_y = y_s + 57.0 * o * S
+    alt_font = _metin_sigdir_font(d, alt_metin, ic_g, round(11.0 * o * S), round(9.2 * o * S), "regular")
+    alt_metin = _metin_kirp(d, alt_metin, alt_font, ic_g)
+    d.text((ic_sol, alt_y), alt_metin, fill=_hex_rgba(SOLUK), font=alt_font, anchor="lm")
+
+
+def _dolgu_ciz(d, ic_sol, bar_y, ic_g, bar_r, renk, kalan, anim_oran):
     if anim_oran is None:
         dolum = (kalan / 100.0) if kalan is not None else 0.0
     else:
@@ -1214,11 +1342,6 @@ def _kart_pencere_blogu_ciz(
             radius=r_dolu,
             fill=_hex_rgba(renk),
         )
-
-    alt_y = y_s + 57.0 * o * S
-    alt_font = _metin_sigdir_font(d, alt_metin, ic_g, round(11.0 * o * S), round(9.2 * o * S), "regular")
-    alt_metin = _metin_kirp(d, alt_metin, alt_font, ic_g)
-    d.text((ic_sol, alt_y), alt_metin, fill=_hex_rgba(SOLUK), font=alt_font, anchor="lm")
 
 
 def kart_gorseli(
@@ -1252,6 +1375,14 @@ def kart_gorseli(
     o = min(w / 368.0, h / 356.0)
     yaricap_s = round(16.0 * o * S)
 
+    bes = _pencere_durumu_coz(bes_durum, False)
+    hft = _pencere_durumu_coz(hft_durum, True)
+    anahtar = (w, h, arac_ad, marka_renk, kaynak_etiketi, bes, hft, son_guncelleme,
+               not_metni, not_renk, hover_dugme, yenileniyor, bes_baslik, hft_baslik, dil.etkin_dil())
+    kayit = getattr(kart_gorseli, "_son", None)
+    if kayit and kayit[0] == anahtar:
+        return kayit[1].kare(tarama_faz, donus_aci, (bes_anim_oran, hft_anim_oran))
+    alanlar = []
     img = _kabuk_olustur(w_s, h_s, yaricap_s, False, KENAR, max(2, round(1.1 * o * S))).copy()
     d = ImageDraw.Draw(img)
 
@@ -1276,7 +1407,7 @@ def kart_gorseli(
     )
 
     if yenileniyor:
-        _tarama_seridi_ciz(d, w_s, tarama_faz, o)
+        alanlar.append(("tarama", 0, 0, w_s, 5*o*S, o))
 
     p = 16.0 * o
     p_s = p * S
@@ -1315,8 +1446,8 @@ def kart_gorseli(
 
     # 5 Saatlik ve Haftalık limit blokları
     blok_h_s = 74.0 * o * S
-    _kart_pencere_blogu_ciz(d, p_s, 52.0 * o * S, ic_g_s, blok_h_s, bes_baslik, bes_durum, bes_anim_oran, False, o)
-    _kart_pencere_blogu_ciz(d, p_s, 136.0 * o * S, ic_g_s, blok_h_s, hft_baslik, hft_durum, hft_anim_oran, True, o)
+    _kart_pencere_blogu_ciz(d, p_s, 52.0 * o * S, ic_g_s, blok_h_s, bes_baslik, bes, alanlar, False, o)
+    _kart_pencere_blogu_ciz(d, p_s, 136.0 * o * S, ic_g_s, blok_h_s, hft_baslik, hft, alanlar, True, o)
 
     # Ayraç çizgisi
     ayrac_y_s = 224.0 * o * S
@@ -1397,11 +1528,17 @@ def kart_gorseli(
         icx = bas_x + ikon_r
         icy = dy * S
 
-        _yenile_ikonu_ciz(d, icx, icy, ikon_r, ikon_c, aci_deg=float(donus_aci) if mesgul_bu else 0.0)
+        if mesgul_bu:
+            alanlar.append(("ikon", icx-2*ikon_r, icy-2*ikon_r, 4*ikon_r, 4*ikon_r,
+                            (icx, icy, ikon_r, ikon_c)))
+        else:
+            _yenile_ikonu_ciz(d, icx, icy, ikon_r, ikon_c)
 
         d.text((bas_x + ikon_r * 2.0 + bosluk, icy), metin_d, fill=yazi_c, font=f_d, anchor="lm")
 
-    return _kucult(img, w, h), hitboxes
+    katman = _Katman(img, hitboxes, alanlar)
+    kart_gorseli._son = anahtar, katman
+    return katman.kare(tarama_faz, donus_aci, (bes_anim_oran, hft_anim_oran))
 
 
 # ================================================================ 5. TOAST (YÜZER BİLDİRİM)
