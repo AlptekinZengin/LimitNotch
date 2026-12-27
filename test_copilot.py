@@ -9,8 +9,8 @@ from unittest import mock
 
 os.environ["LIMITNOTCH_DIL"] = "tr"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import durum_ortak as ortak  # noqa: E402
-from baglayicilar import copilot as c  # noqa: E402
+import state_store as ortak  # noqa: E402
+from connectors import copilot as c  # noqa: E402
 
 GERCEK = {
     "copilot_plan": "individual", "access_type_sku": "free_limited_copilot",

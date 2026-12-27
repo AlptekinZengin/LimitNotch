@@ -1,18 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""LimitNotch tek dosya (.exe) PyInstaller yapılandırması."""
+"""PyInstaller spec for the single-file LimitNotch executable."""
 
 a = Analysis(
-    ["limit_cubugu.pyw"],
+    ["limitnotch.pyw"],
     pathex=["."],
     binaries=[],
     datas=[("assets/limitnotch.ico", "assets")],
     hiddenimports=[
-        "baglayicilar",
-        "baglayicilar.taban",
-        "baglayicilar.claude",
-        "baglayicilar.codex",
-        "baglayicilar.antigravity",
-        "baglayicilar.copilot",
+        "connectors",
+        "connectors.base",
+        "connectors.claude",
+        "connectors.codex",
+        "connectors.antigravity",
+        "connectors.copilot",
         "PIL",
         "PIL.Image",
         "PIL.ImageDraw",

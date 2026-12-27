@@ -1,5 +1,5 @@
 ﻿__pycache__/
-test_cikti/
+test_output/
 *.pyc
 build/
 dist/
